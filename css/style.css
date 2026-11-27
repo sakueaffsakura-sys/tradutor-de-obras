@@ -201,3 +201,19 @@ details summary { cursor: pointer; color: var(--suave); margin: 8px 0; }
   .topo nav a, .link { padding: 6px 8px; }
 }
 @media (max-width: 480px) { .grade2 { grid-template-columns: 1fr; } }
+
+/* importação */
+.lista-import { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow-y: auto; }
+.lista-import:empty { display: none; }
+.item-import { display: flex; align-items: center; gap: 8px; background: var(--fundo); border: 2px solid var(--borda); border-radius: 10px; padding: 8px 10px; }
+.item-import .num-cap { width: 80px; padding: 6px 8px; }
+.nome-import { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.nome-import small { display: inline; margin-left: 8px; }
+.aviso-existe { color: var(--destaque); margin: 0; font-weight: 700; }
+.passos { margin: 0; padding-left: 22px; line-height: 1.7; }
+.codigo { max-height: 160px; overflow: auto; word-break: break-all; font-size: 11px; }
+.desc-import { white-space: pre-line; max-height: 180px; overflow: auto; color: var(--suave); font-size: 14px; }
+.desc-obra { white-space: pre-line; max-height: 6.2em; overflow: hidden; cursor: pointer; color: var(--suave); position: relative; }
+.desc-obra::after { content: "ver mais ▾"; position: absolute; right: 0; bottom: 0; background: var(--cartao); color: var(--amarelo); font-size: 13px; padding-left: 8px; }
+.desc-obra.aberta { max-height: none; }
+.desc-obra.aberta::after { content: none; }

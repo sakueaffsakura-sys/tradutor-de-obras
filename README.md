@@ -13,6 +13,10 @@ Site para traduzir **mangá, manhwa, manhua e comics** com IA da OpenAI (modelo 
 5. No capítulo, **Traduzir tudo e salvar** — ou abra uma página para revisar: arraste/redimensione os balões, edite o texto e salve.
 6. **📖 Ler** mostra o capítulo traduzido. Tudo fica guardado no banco (SQL) e no armazenamento.
 
+## Importar do comix.to
+- **Obra:** em *Obras → ⬇ Importar do comix.to*, copie o código do botão e salve como favorito no navegador. Na página da obra no comix.to, toque no favorito: a obra vem com título, capa, sinopse, tipo e idioma.
+- **Capítulos:** o comix.to bloqueia servidores (Cloudflare), então as páginas vêm do celular. Baixe os capítulos em CBZ com a extensão *Comix Downloader* (Firefox para Android) e, na obra, use **📦 Importar CBZ/ZIP**. O site lê CBZ, ZIP com vários CBZ dentro, ZIP com pastas por capítulo e imagens soltas; usa o `ComicInfo.xml` para o número do capítulo e pode traduzir tudo em seguida.
+
 ## Como funciona
 - `index.html`, `css/`, `js/` — site estático (GitHub Pages).
 - **Supabase** (projeto `tradutor-de-obras`): Postgres com tabelas `obras`, `capitulos`, `paginas`, `configuracoes`, `chaves_api` (RLS: cada usuário só vê o que é dele) + bucket privado `obras` para as imagens.

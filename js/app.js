@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { SUPABASE_URL, SUPABASE_KEY, BUCKET } from "./config.js";
 import { renderizar, canvasParaBlob, ajustarTexto, FONTE, FONTE_SFX, carregarFontes } from "./render.js";
+import { analisarArquivos, prepararImagem, obraDoHtml, normalizarObraComix, decodificar, bookmarklet } from "./importar.js";
 
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const app = document.getElementById("app");
@@ -89,6 +90,17 @@ function imgAssinada(path, attrs = {}) {
   const img = h("img", { loading: "lazy", alt: "", ...attrs });
   if (path) urlAssinada(path).then((u) => u && (img.src = u));
   return img;
+}
+
+function capaObra(o, grande = false) {
+  const letra = () => h("span", {}, (o.titulo || "?").slice(0, 1).toUpperCase());
+  if (o.capa_path) return imgAssinada(o.capa_path);
+  if (o.capa_url) {
+    const img = h("img", { src: o.capa_url, referrerpolicy: "no-referrer", loading: "lazy", alt: "" });
+    img.onerror = () => img.replaceWith(letra());
+    return img;
+  }
+  return letra();
 }
 
 const extensao = (nome) => (nome.match(/\.([a-z0-9]+)$/i)?.[1] || "jpg").toLowerCase();
@@ -211,7 +223,7 @@ async function telaObras() {
   const grade = obras.length
     ? h("div", { class: "grade-obras" }, obras.map((o) =>
         h("a", { class: "obra", href: `#/obra/${o.id}` },
-          h("div", { class: "capa" }, o.capa_path ? imgAssinada(o.capa_path) : h("span", {}, o.titulo.slice(0, 1).toUpperCase()), h("span", { class: "selo" }, TIPOS[o.tipo] || o.tipo)),
+          h("div", { class: "capa" }, capaObra(o), h("span", { class: "selo" }, TIPOS[o.tipo] || o.tipo)),
           h("strong", {}, o.titulo),
           h("small", {}, `${o.capitulos?.[0]?.count || 0} capítulo(s) · ${o.idioma_destino}`),
         )))
@@ -220,7 +232,7 @@ async function telaObras() {
         h("p", {}, "Primeiro crie a obra; depois adicione capítulos com as páginas para traduzir."));
 
   tela(
-    h("div", { class: "cabecalho" }, h("h1", {}, "Minhas obras"), btnNova),
+    h("div", { class: "cabecalho" }, h("h1", {}, "Minhas obras"), h("div", { class: "linha" }, h("a", { class: "btn", href: "#/importar" }, "⬇ Importar do comix.to"), btnNova)),
     grade,
     area,
   );
@@ -256,17 +268,24 @@ async function telaObra(id) {
   const proximo = caps.length ? Math.floor(Math.max(...caps.map((c) => Number(c.numero)))) + 1 : 1;
   const btnCap = h("button", { class: "btn primario" }, "+ Novo capítulo");
   btnCap.onclick = () => { area.replaceChildren(formCapitulo(obra, proximo)); area.scrollIntoView({ behavior: "smooth" }); };
+  const btnImportar = h("button", { class: "btn primario" }, "📦 Importar CBZ/ZIP");
+  btnImportar.onclick = () => { area.replaceChildren(importadorCapitulos(obra, caps)); area.scrollIntoView({ behavior: "smooth" }); };
+  const pendentes = caps.reduce((n, c) => n + c.paginas.filter((p) => p.status !== "salva").length, 0);
+  const btnTraduzirTudo = h("button", { class: "btn" }, `✨ Traduzir pendentes (${pendentes} pág.)`);
+  btnTraduzirTudo.disabled = !pendentes;
+  btnTraduzirTudo.onclick = () => { area.replaceChildren(painelTraduzirObra(obra)); area.scrollIntoView({ behavior: "smooth" }); };
 
   tela(
     h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › ", obra.titulo),
     h("section", { class: "obra-topo cartao" },
-      h("div", { class: "capa grande" }, obra.capa_path ? imgAssinada(obra.capa_path) : h("span", {}, obra.titulo.slice(0, 1))),
+      h("div", { class: "capa grande" }, capaObra(obra)),
       h("div", { class: "obra-info" },
         h("h1", {}, obra.titulo),
         h("p", { class: "tags" }, h("span", {}, TIPOS[obra.tipo]), h("span", {}, obra.idioma_origem === "auto" ? "Origem: automática" : obra.idioma_origem), h("span", {}, "→ " + obra.idioma_destino)),
-        obra.descricao && h("p", {}, obra.descricao),
+        obra.descricao && h("p", { class: "desc-obra", title: "Toque para ver tudo", onclick: (e) => e.currentTarget.classList.toggle("aberta") }, obra.descricao),
         obra.glossario && h("details", {}, h("summary", {}, "Glossário"), h("pre", {}, obra.glossario)),
-        h("div", { class: "linha" }, btnCap, btnEditar, btnApagar),
+        obra.fonte_url && h("p", {}, h("a", { href: obra.fonte_url, target: "_blank", rel: "noopener" }, "Página original ↗")),
+        h("div", { class: "linha" }, btnImportar, btnCap, btnTraduzirTudo, btnEditar, btnApagar),
       ),
     ),
     h("h2", {}, "Capítulos"),
@@ -279,7 +298,7 @@ async function telaObra(id) {
             h("span", { class: "barra" }, h("i", { style: `width:${total ? (prontas / total) * 100 : 0}%` })),
             h("small", {}, `${prontas}/${total} páginas traduzidas`));
         }))
-      : h("p", { class: "vazio" }, "Nenhum capítulo. Clique em “+ Novo capítulo” e envie as páginas."),
+      : h("p", { class: "vazio" }, "Nenhum capítulo. Use “📦 Importar CBZ/ZIP” ou “+ Novo capítulo”."),
     area,
   );
 }
@@ -630,6 +649,264 @@ async function telaPagina(id) {
   desenharLista();
 }
 
+// ---------- tradução em lote ----------
+const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Traduz e salva páginas (2 por vez). Para tudo se a chave for inválida ou o crédito acabar.
+async function traduzirLote(paginas, obra, modelo, aoProgresso) {
+  const tarefas = [...paginas];
+  let feitas = 0, erros = 0, parado = null;
+  const trabalhador = async () => {
+    while (tarefas.length && !parado) {
+      const p = tarefas.shift();
+      for (let tentativa = 0; tentativa < 3; tentativa++) {
+        try {
+          if (p.status === "traduzida" && p.baloes?.length) await salvarImagemTraduzida(p, obra);
+          else await traduzirESalvar(p, obra, modelo);
+          break;
+        } catch (e) {
+          const msg = e.message || "";
+          if (/OpenAI \(401\)|quota|billing|Conecte sua conta/i.test(msg)) { parado = msg; erros++; break; }
+          if (/OpenAI \(429\)|OpenAI \(5\d\d\)/.test(msg) && tentativa < 2) { await espera(15000 * (tentativa + 1)); continue; }
+          erros++; break;
+        }
+      }
+      feitas++;
+      aoProgresso?.(feitas, paginas.length, erros);
+    }
+  };
+  await Promise.all([trabalhador(), trabalhador()]);
+  return { feitas, erros, parado };
+}
+
+function barraProgresso() {
+  const el = h("div", { class: "progresso" }, h("span", { class: "barra" }, h("i", {})), h("small", {}));
+  el.definir = (frac, texto) => { $("i", el).style.width = `${Math.min(100, frac * 100)}%`; $("small", el).textContent = texto; };
+  return el;
+}
+
+function painelTraduzirObra(obra) {
+  const modelo = seletorModelo(config.modelo);
+  const btn = h("button", { class: "btn primario" }, "Começar");
+  const prog = barraProgresso();
+  prog.hidden = true;
+  btn.onclick = async () => {
+    btn.disabled = true; prog.hidden = false;
+    const caps = checar(await sb.from("capitulos").select("id, numero").eq("obra_id", obra.id).order("numero"));
+    let total = 0, feitasTotal = 0, errosTotal = 0;
+    const porCap = [];
+    for (const c of caps) {
+      const pgs = checar(await sb.from("paginas").select("*").eq("capitulo_id", c.id).neq("status", "salva").order("ordem"));
+      if (pgs.length) { porCap.push([c, pgs]); total += pgs.length; }
+    }
+    for (const [c, pgs] of porCap) {
+      const r = await traduzirLote(pgs, obra, modelo.value, (f, t, e) =>
+        prog.definir((feitasTotal + f) / total, `Cap. ${Number(c.numero)} — ${feitasTotal + f}/${total} páginas${errosTotal + e ? ` · ${errosTotal + e} erro(s)` : ""}`));
+      feitasTotal += r.feitas; errosTotal += r.erros;
+      if (r.parado) { aviso(r.parado, "erro"); break; }
+    }
+    aviso(errosTotal ? `Terminou com ${errosTotal} erro(s).` : "Obra traduzida!", errosTotal ? "erro" : "");
+    telaObra(obra.id);
+  };
+  return h("section", { class: "cartao form" },
+    h("h2", {}, "Traduzir todos os capítulos"),
+    h("p", { class: "sub" }, "Traduz e salva todas as páginas ainda não salvas, capítulo por capítulo, em ordem. Deixe esta tela aberta até terminar."),
+    h("label", {}, "Modelo", modelo),
+    btn, prog);
+}
+
+// ---------- importar capítulos (CBZ/ZIP) ----------
+function importadorCapitulos(obra, capsExistentes) {
+  const existentes = new Set(capsExistentes.map((c) => Number(c.numero)));
+  const entrada = h("input", { type: "file", multiple: true, accept: ".cbz,.zip,application/zip,application/x-cbz,image/*" });
+  const info = h("small", {}, "Pode escolher vários arquivos de uma vez (um CBZ por capítulo, ou um ZIP com vários capítulos dentro).");
+  const lista = h("div", { class: "lista-import" });
+  const traduzir = h("input", { type: "checkbox" });
+  const modelo = seletorModelo(config.modelo);
+  const btn = h("button", { class: "btn primario", type: "button", hidden: true }, "Importar");
+  const prog = barraProgresso();
+  prog.hidden = true;
+  let caps = [];
+
+  const atualizarBotao = () => {
+    const n = caps.filter((c) => c.marcado).length;
+    btn.textContent = `Importar ${n} capítulo(s)`;
+    btn.disabled = !n;
+  };
+
+  entrada.onchange = async () => {
+    if (!entrada.files.length) return;
+    lista.replaceChildren(h("p", { class: "vazio" }, "Lendo arquivos…"));
+    try {
+      caps = await analisarArquivos(entrada.files, (i, t, nome) => lista.replaceChildren(h("p", { class: "vazio" }, `Lendo ${i}/${t}: ${nome}`)));
+    } catch (e) { lista.replaceChildren(h("p", { class: "vazio" }, "Erro: " + e.message)); return; }
+    if (!caps.length) { lista.replaceChildren(h("p", { class: "vazio" }, "Nenhuma imagem encontrada nesses arquivos.")); return; }
+    let prox = Math.max(0, ...existentes, ...caps.map((c) => c.numero || 0)) + 1;
+    caps.sort((a, b) => (a.numero ?? 1e9) - (b.numero ?? 1e9));
+    for (const c of caps) {
+      if (c.numero == null) c.numero = prox++;
+      c.marcado = !existentes.has(Number(c.numero));
+    }
+    lista.replaceChildren(...caps.map((c) => {
+      const chk = h("input", { type: "checkbox", checked: c.marcado });
+      chk.onchange = () => { c.marcado = chk.checked; atualizarBotao(); };
+      const num = h("input", { type: "number", step: "0.1", value: c.numero, class: "num-cap" });
+      const aviso2 = h("small", { class: "aviso-existe" }, existentes.has(Number(c.numero)) ? "já existe" : "");
+      num.oninput = () => { c.numero = Number(num.value); aviso2.textContent = existentes.has(c.numero) ? "já existe" : ""; };
+      return h("div", { class: "item-import" }, chk, h("span", {}, "Cap."), num,
+        h("span", { class: "nome-import" }, c.titulo || c.nome, h("small", {}, `${c.paginas.length} páginas`)), aviso2);
+    }));
+    btn.hidden = false;
+    atualizarBotao();
+  };
+
+  btn.onclick = async () => {
+    const escolhidos = caps.filter((c) => c.marcado);
+    const repetidos = escolhidos.filter((c) => existentes.has(Number(c.numero)));
+    if (repetidos.length) return aviso(`Capítulo ${repetidos.map((c) => c.numero).join(", ")} já existe. Mude o número ou desmarque.`, "erro");
+    btn.disabled = true; entrada.disabled = true; prog.hidden = false;
+    const totalPaginas = escolhidos.reduce((n, c) => n + c.paginas.length, 0);
+    let enviadas = 0, erros = 0;
+    const criados = [];
+    for (const c of escolhidos) {
+      try {
+        const cap = checar(await sb.from("capitulos").insert({ obra_id: obra.id, numero: Number(c.numero), titulo: c.titulo || null }).select().single());
+        const linhas = new Array(c.paginas.length);
+        const fila = c.paginas.map((pg, i) => ({ pg, i }));
+        const enviar = async () => {
+          while (fila.length) {
+            const { pg, i } = fila.shift();
+            const bruto = await pg.obter();
+            const { blob, ext, tipo } = await prepararImagem(bruto, pg.nome);
+            const path = `${usuario.id}/${obra.id}/${cap.id}/${String(i + 1).padStart(3, "0")}-${Date.now().toString(36)}.${ext}`;
+            checar(await sb.storage.from(BUCKET).upload(path, blob, { contentType: tipo }));
+            linhas[i] = { capitulo_id: cap.id, ordem: i + 1, original_path: path };
+            enviadas++;
+            prog.definir(enviadas / totalPaginas, `Enviando cap. ${Number(c.numero)} — ${enviadas}/${totalPaginas} páginas`);
+          }
+        };
+        await Promise.all([enviar(), enviar(), enviar()]);
+        const paginas = checar(await sb.from("paginas").insert(linhas).select());
+        existentes.add(Number(c.numero));
+        criados.push({ cap, paginas });
+      } catch (e) { erros++; aviso(`Cap. ${c.numero}: ${e.message}`, "erro"); }
+    }
+
+    if (traduzir.checked && criados.length) {
+      const total = criados.reduce((n, x) => n + x.paginas.length, 0);
+      let base = 0, errosT = 0;
+      for (const { cap, paginas } of criados) {
+        const r = await traduzirLote(paginas.sort((a, b) => a.ordem - b.ordem), obra, modelo.value, (f, t, e) =>
+          prog.definir((base + f) / total, `Traduzindo cap. ${Number(cap.numero)} — ${base + f}/${total} páginas${errosT + e ? ` · ${errosT + e} erro(s)` : ""}`));
+        base += r.feitas; errosT += r.erros;
+        if (r.parado) { aviso(r.parado, "erro"); break; }
+      }
+      erros += errosT;
+    }
+    aviso(erros ? `Importação terminou com ${erros} erro(s).` : `${criados.length} capítulo(s) importado(s)!`, erros ? "erro" : "");
+    telaObra(obra.id);
+  };
+
+  return h("section", { class: "cartao form" },
+    h("h2", {}, "Importar capítulos"),
+    h("div", { class: "explica" },
+      h("p", {}, h("b", {}, "Do comix.to: "), "no Firefox do Android, instale a extensão ",
+        h("a", { href: "https://addons.mozilla.org/addon/comix-chapter-downloader/", target: "_blank", rel: "noopener" }, "Comix Downloader"),
+        ", abra a obra, toque em Comics Downloader no menu ⋮ → Extensões, escolha os capítulos em CBZ e baixe. Depois escolha os arquivos aqui."),
+      h("p", {}, "Também funciona com qualquer CBZ/ZIP de imagens ou com várias imagens soltas.")),
+    h("label", {}, "Arquivos", entrada, info),
+    lista,
+    h("label", { class: "check" }, traduzir, "Traduzir e salvar logo depois de importar"),
+    h("label", {}, "Modelo", modelo),
+    btn, prog);
+}
+
+// ---------- importar obra do comix.to ----------
+async function telaImportar(payload) {
+  const site = location.origin + location.pathname;
+  const codigo = bookmarklet(site);
+  const area = h("div", {});
+
+  async function mostrar(dados) {
+    if (!dados.titulo) return aviso("Não encontrei o título da obra. Use a página da OBRA (não do capítulo).", "erro");
+    let existente = null;
+    if (dados.fonte_url) {
+      const r = await sb.from("obras").select("id, titulo").eq("fonte_url", dados.fonte_url).maybeSingle();
+      existente = r.data;
+    }
+    const btnCriar = h("button", { class: "btn primario" }, "Criar obra");
+    btnCriar.onclick = async () => {
+      const fim = botaoCarregando(btnCriar, "Criando…");
+      try {
+        const obra = checar(await sb.from("obras").insert({ ...dados, idioma_destino: config.idioma_destino }).select().single());
+        // tenta guardar uma cópia da capa (se o site permitir)
+        if (dados.capa_url) {
+          try {
+            const r = await fetch(dados.capa_url, { referrerPolicy: "no-referrer" });
+            if (r.ok) {
+              const b = await r.blob();
+              const path = `${usuario.id}/${obra.id}/capa.${(b.type.split("/")[1] || "jpg").replace("jpeg", "jpg")}`;
+              await sb.storage.from(BUCKET).upload(path, b, { upsert: true, contentType: b.type });
+              await sb.from("obras").update({ capa_path: path }).eq("id", obra.id);
+            }
+          } catch { /* fica com o link da capa */ }
+        }
+        aviso("Obra criada! Agora importe os capítulos.");
+        location.hash = `#/obra/${obra.id}`;
+      } catch (e) { aviso(e.message, "erro"); fim(); }
+    };
+    area.replaceChildren(h("section", { class: "obra-topo cartao" },
+      h("div", { class: "capa grande" }, capaObra(dados)),
+      h("div", { class: "obra-info" },
+        h("h1", {}, dados.titulo),
+        dados.titulo_alternativo && h("p", { class: "sub" }, dados.titulo_alternativo),
+        h("p", { class: "tags" }, h("span", {}, TIPOS[dados.tipo]), h("span", {}, dados.idioma_origem === "auto" ? "Origem: automática" : dados.idioma_origem), ...(dados.generos || []).slice(0, 6).map((g) => h("span", {}, g))),
+        dados.descricao && h("p", { class: "desc-import" }, dados.descricao),
+        existente
+          ? h("div", { class: "linha" }, h("span", {}, "Essa obra já está na sua lista. "), h("a", { class: "btn primario", href: `#/obra/${existente.id}` }, "Abrir obra"))
+          : h("div", { class: "linha" }, btnCriar))));
+    area.scrollIntoView({ behavior: "smooth" });
+  }
+
+  const html = h("textarea", { rows: 4, placeholder: "Cole aqui o HTML da página da obra (opcional)" });
+  const btnColar = h("button", { class: "btn", type: "button" }, "Ler HTML colado");
+  btnColar.onclick = () => {
+    try { mostrar(obraDoHtml(html.value)); } catch (e) { aviso("Não consegui ler: " + e.message, "erro"); }
+  };
+  const btnCopiar = h("button", { class: "btn primario", type: "button" }, "📋 Copiar código do botão");
+  btnCopiar.onclick = async () => {
+    try { await navigator.clipboard.writeText(codigo); }
+    catch { const t = h("textarea", {}, codigo); document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
+    aviso("Código copiado!");
+  };
+
+  tela(
+    h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › Importar"),
+    h("h1", {}, "Importar do comix.to"),
+    area,
+    h("section", { class: "cartao form" },
+      h("h2", {}, "1. Criar a obra com um toque"),
+      h("ol", { class: "passos" },
+        h("li", {}, "Toque em ", h("b", {}, "Copiar código do botão"), "."),
+        h("li", {}, "No Chrome do celular, adicione qualquer página aos favoritos (☆). Depois edite esse favorito: nome ", h("b", {}, "Tradutor"), " e, no endereço, apague tudo e cole o código."),
+        h("li", {}, "Abra a página da obra no comix.to (ex.: comix.to/title/…), toque na barra de endereço, digite ", h("b", {}, "Tradutor"), " e toque no favorito com a estrela."),
+        h("li", {}, "Você volta para cá com título, capa, sinopse, tipo e idioma prontos. É só tocar em ", h("b", {}, "Criar obra"), ".")),
+      btnCopiar,
+      h("details", {}, h("summary", {}, "Ver o código"), h("pre", { class: "codigo" }, codigo)),
+      h("details", {}, h("summary", {}, "Sem favorito: colar o HTML da página"), html, btnColar)),
+    h("section", { class: "cartao form" },
+      h("h2", {}, "2. Trazer os capítulos"),
+      h("p", {}, "O comix.to bloqueia downloads feitos por servidores, então as páginas precisam vir do seu celular: use a extensão ",
+        h("a", { href: "https://addons.mozilla.org/addon/comix-chapter-downloader/", target: "_blank", rel: "noopener" }, "Comix Downloader"),
+        " no Firefox para Android, baixe os capítulos em CBZ e, na obra, toque em ", h("b", {}, "📦 Importar CBZ/ZIP"), ".")),
+  );
+
+  if (payload) {
+    try { await mostrar(normalizarObraComix(decodificar(payload))); }
+    catch (e) { aviso("Link de importação inválido: " + e.message, "erro"); }
+  }
+}
+
 // ---------- leitor ----------
 async function telaLeitor(id) {
   tela(h("div", { class: "carregando" }, "Carregando…"));
@@ -752,7 +1029,8 @@ async function rotear() {
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("ativo", a.dataset.nav === (rota === "conexao" ? "conexao" : "obras")));
   window.onresize = null;
   try {
-    if (rota === "obra" && id) await telaObra(id);
+    if (rota === "importar") await telaImportar(id);
+    else if (rota === "obra" && id) await telaObra(id);
     else if (rota === "capitulo" && id) await telaCapitulo(id);
     else if (rota === "pagina" && id) await telaPagina(id);
     else if (rota === "ler" && id) await telaLeitor(id);
