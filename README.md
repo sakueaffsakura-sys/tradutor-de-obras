@@ -1,1 +1,21 @@
-# tradutor-de-obras
+# Tradutor de Obras
+
+Site para traduzir **mangá, manhwa, manhua e comics** com IA da OpenAI (modelo à sua escolha).
+
+**Site no ar:** https://sakueaffsakura-sys.github.io/tradutor-de-obras/
+
+## Como usar
+1. **Criar conta** na tela inicial (e-mail + senha).
+2. **Conexão IA** → cole sua chave de API da OpenAI (`sk-...`, em platform.openai.com/api-keys) e escolha o modelo padrão.
+   A assinatura do ChatGPT Plus não funciona em outros sites; é preciso a chave de API (cobrança por uso).
+3. **Obras → + Nova obra**: título, tipo, idiomas e glossário de nomes (deixa a tradução consistente).
+4. Na obra, **+ Novo capítulo** e envie todas as páginas (ordenadas pelo nome do arquivo).
+5. No capítulo, **Traduzir tudo e salvar** — ou abra uma página para revisar: arraste/redimensione os balões, edite o texto e salve.
+6. **📖 Ler** mostra o capítulo traduzido. Tudo fica guardado no banco (SQL) e no armazenamento.
+
+## Como funciona
+- `index.html`, `css/`, `js/` — site estático (GitHub Pages).
+- **Supabase** (projeto `tradutor-de-obras`): Postgres com tabelas `obras`, `capitulos`, `paginas`, `configuracoes`, `chaves_api` (RLS: cada usuário só vê o que é dele) + bucket privado `obras` para as imagens.
+- `supabase/functions/tradutor` — função do servidor que guarda a chave da OpenAI (nunca volta para o navegador), lista os modelos da sua conta e traduz a página: envia a imagem ao modelo, que devolve posição + texto traduzido de cada balão (com glossário e contexto das páginas anteriores).
+- O navegador desenha a tradução por cima da página e salva a imagem final.
+- `supabase/migrations/` — SQL do banco.
