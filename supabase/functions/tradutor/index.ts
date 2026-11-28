@@ -196,38 +196,76 @@ function promptSistema(o: { tipo: string; origem: string; destino: string; titul
 Obra: "${o.titulo}" (${o.tipo}). Idioma de origem: ${o.origem === "auto" ? "detecte automaticamente" : o.origem}. Traduza para: ${o.destino}.
 ${ordem}
 
-Tarefa: encontre TODO texto da imagem (balões de fala, pensamentos, caixas de narração, placas e onomatopeias) e traduza.
+Tarefa: encontre TODO texto da imagem (balões de fala, gritos, pensamentos, caixas de narração, placas e onomatopeias) e traduza.
 Regras de tradução:
 - Tradução natural e fluida, como uma scan de qualidade; mantenha o tom, a personalidade e as gírias de cada personagem.
 - Não traduza literalmente; adapte expressões e piadas. Mantenha nomes próprios como estão (ou como no glossário).
+- A tradução deve ter tamanho parecido com o original para caber no balão; prefira frases curtas.
 - Onomatopeias: adapte para o idioma de destino de forma curta.
-- Junte numa só entrada o texto que estiver dentro do mesmo balão.
+- Junte numa só entrada o texto que estiver dentro do mesmo balão/caixa.
 ${o.glossario ? `\nGlossário obrigatório (use exatamente estes termos):\n${o.glossario}\n` : ""}${o.contexto ? `\nContexto das páginas anteriores deste capítulo (para manter coerência):\n${o.contexto}\n` : ""}
-Coordenadas: para cada texto, dê a caixa que cobre a área de texto dentro do balão, em PORCENTAGEM da largura (x, w) e da altura (y, h) da imagem, de 0 a 100, sendo x,y o canto superior esquerdo.
+Posições (MUITO IMPORTANTE, em PORCENTAGEM da largura e da altura da imagem, de 0 a 100, formato [x, y, largura, altura] com x,y no canto superior esquerdo):
+- "texto": a menor caixa que contém TODAS as letras originais desse balão, incluindo pontuação, reticências e aspas. Na dúvida, um pouco maior.
+- "area": o espaço livre DENTRO do balão/caixa onde a tradução pode ser escrita (o interior branco do balão ou da caixa de narração, sem a borda). Para onomatopeias e texto solto sobre o desenho, use a mesma caixa do texto.
 
 Responda APENAS com JSON neste formato, sem nenhum texto antes ou depois:
-{"baloes":[{"x":10.5,"y":4.2,"w":22,"h":8,"tipo":"fala","original":"texto original","traducao":"texto traduzido"}]}
-tipo pode ser: fala, pensamento, narracao, placa, sfx. Ordene na ordem de leitura. Se não houver texto, responda {"baloes":[]}.`;
+{"baloes":[{"texto":[30.5,12.2,22,6],"area":[27,10,29,11],"tipo":"fala","original":"texto original","traducao":"texto traduzido"}]}
+tipo pode ser: fala, grito, pensamento, narracao, placa, sfx. Ordene na ordem de leitura. Se não houver texto, responda {"baloes":[]}.`;
+}
+
+function promptRevisao(o: { destino: string; glossario?: string; baloes: any[] }) {
+  return `Você é o revisor final de uma scanlation traduzida para ${o.destino}.
+Você recebe DUAS imagens: a primeira é a página ORIGINAL, a segunda é a página TRADUZIDA (resultado final).
+Lista numerada dos balões traduzidos (índice começa em 0):
+${o.baloes.map((b, i) => `${i}. [${b.tipo || "fala"}] original: ${JSON.stringify(b.original || "")} | tradução: ${JSON.stringify(b.traducao || "")}`).join("\n")}
+${o.glossario ? `\nGlossário obrigatório:\n${o.glossario}\n` : ""}
+Verifique na imagem traduzida:
+1. Texto ORIGINAL que ainda aparece (letras, pedaços de letras, pontuação) — tipo "sobrou_original".
+2. Texto que existe na original mas não foi traduzido nem está na lista — tipo "faltando" (informe as caixas).
+3. Tradução cortada, saindo do balão, pequena demais ou ilegível — tipo "layout".
+4. Tradução errada, sem sentido, literal demais ou com erro de português — tipo "traducao" (dê a correção).
+
+Responda APENAS com JSON:
+{"ok":true|false,"nota":0-10,"problemas":[{"balao":0,"tipo":"traducao","descricao":"curta, em português","correcao":"novo texto (só para tipo traducao)"}],
+ "faltando":[{"texto":[x,y,w,h],"area":[x,y,w,h],"tipo":"fala","original":"...","traducao":"..."}]}
+Coordenadas em porcentagem da imagem (0-100). Se estiver tudo certo: {"ok":true,"nota":10,"problemas":[],"faltando":[]}.`;
+}
+
+function lerJson(conteudo: string) {
+  try { return JSON.parse(conteudo); } catch {
+    const m = conteudo.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error("A IA não devolveu a resposta no formato esperado. Tente de novo ou troque o modelo.");
+    return JSON.parse(m[0]);
+  }
+}
+
+function caixa(v: any): number[] | null {
+  if (Array.isArray(v) && v.length >= 4 && v.every((n: any) => Number.isFinite(Number(n)))) return v.slice(0, 4).map(Number);
+  return null;
+}
+
+function normalizarBalao(b: any) {
+  const t = caixa(b.texto) || (Number.isFinite(Number(b.x)) ? [b.x, b.y, b.w, b.h].map(Number) : null) || [10, 10, 20, 8];
+  let a = caixa(b.area) || t;
+  // área inválida ou que não encosta no texto: usa o texto
+  if (a[2] < 1 || a[3] < 1 || a[0] > t[0] + t[2] || a[0] + a[2] < t[0] || a[1] > t[1] + t[3] || a[1] + a[3] < t[1]) a = t;
+  const fx = (v: number[]) => {
+    const x = limitar(v[0]), y = limitar(v[1]);
+    return [x, y, limitar(v[2], 0.5, 100 - x), limitar(v[3], 0.5, 100 - y)];
+  };
+  const [tx, ty, tw, th] = fx(t), [x, y, w, h] = fx(a);
+  const tipos = ["fala", "grito", "pensamento", "narracao", "placa", "sfx"];
+  return {
+    x, y, w, h, tx, ty, tw, th,
+    tipo: tipos.includes(String(b.tipo)) ? String(b.tipo) : "fala",
+    original: String(b.original || ""),
+    traducao: String(b.traducao || ""),
+  };
 }
 
 function lerBaloes(conteudo: string) {
-  let parsed: any;
-  try { parsed = JSON.parse(conteudo); } catch {
-    const m = conteudo.match(/\{[\s\S]*\}/);
-    if (!m) throw new Error("A IA não devolveu a tradução no formato esperado. Tente de novo ou troque o modelo.");
-    parsed = JSON.parse(m[0]);
-  }
-  return (Array.isArray(parsed.baloes) ? parsed.baloes : []).map((b: any) => {
-    const x = limitar(b.x), y = limitar(b.y);
-    return {
-      x, y,
-      w: limitar(b.w, 1, 100 - x),
-      h: limitar(b.h, 1, 100 - y),
-      tipo: String(b.tipo || "fala"),
-      original: String(b.original || ""),
-      traducao: String(b.traducao || ""),
-    };
-  });
+  const parsed = lerJson(conteudo);
+  return (Array.isArray(parsed.baloes) ? parsed.baloes : []).map(normalizarBalao);
 }
 
 async function provedorDo(userId: string) {
@@ -239,6 +277,43 @@ async function provedorDo(userId: string) {
   if (pref === "chatgpt" && temChatgpt) return "chatgpt";
   if (pref === "api" && temChave) return "api";
   return temChatgpt ? "chatgpt" : temChave ? "api" : null;
+}
+
+// Pergunta ao modelo (plano do ChatGPT ou chave de API) com texto + imagens. Devolve o texto da resposta.
+async function perguntarModelo(userId: string, provedor: string, modelo: string, sistema: string, pedido: string, imagens: string[]) {
+  if (provedor === "chatgpt") {
+    const corpo = {
+      model: modelo,
+      instructions: sistema,
+      input: [{ role: "user", content: [
+        { type: "input_text", text: pedido },
+        ...imagens.map((url) => ({ type: "input_image", image_url: url, detail: "high" })),
+      ] }],
+    };
+    let tk = await tokenChatGPT(userId);
+    try { return (await responsesStream(tk, corpo)).texto; }
+    catch (err) {
+      if (!/OpenAI \(401\)/.test((err as Error).message)) throw err;
+      tk = await tokenChatGPT(userId, true);
+      return (await responsesStream(tk, corpo)).texto;
+    }
+  }
+  const chave = (await chaveDo(userId))!;
+  const resposta = await openaiJson(chave, "/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({
+      model: modelo,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: sistema },
+        { role: "user", content: [
+          { type: "text", text: pedido },
+          ...imagens.map((url) => ({ type: "image_url", image_url: { url, detail: "high" } })),
+        ] },
+      ],
+    }),
+  });
+  return resposta?.choices?.[0]?.message?.content || "{}";
 }
 
 // ---------- importação direta (botão no comix.to) ----------
@@ -560,57 +635,45 @@ Deno.serve(async (req) => {
           titulo: obra?.titulo || "", glossario: obra?.glossario || "", contexto,
         });
 
-        let conteudo = "", uso = null;
-        if (provedor === "chatgpt") {
-          const corpoResp = {
-            model: modelo,
-            instructions: sistema,
-            input: [{
-              role: "user",
-              content: [
-                { type: "input_text", text: "Traduza todos os textos desta página e devolva só o JSON." },
-                { type: "input_image", image_url: url.signedUrl, detail: "high" },
-              ],
-            }],
-          };
-          let tk = await tokenChatGPT(user.id);
-          try {
-            ({ texto: conteudo, uso } = await responsesStream(tk, corpoResp));
-          } catch (err) {
-            if (!/OpenAI \(401\)/.test((err as Error).message)) throw err;
-            tk = await tokenChatGPT(user.id, true);
-            ({ texto: conteudo, uso } = await responsesStream(tk, corpoResp));
-          }
-        } else {
-          const chave = (await chaveDo(user.id))!;
-          const resposta = await openaiJson(chave, "/chat/completions", {
-            method: "POST",
-            body: JSON.stringify({
-              model: modelo,
-              response_format: { type: "json_object" },
-              messages: [
-                { role: "system", content: sistema },
-                { role: "user", content: [
-                  { type: "text", text: "Traduza todos os textos desta página e devolva o JSON." },
-                  { type: "image_url", image_url: { url: url.signedUrl, detail: "high" } },
-                ] },
-              ],
-            }),
-          });
-          conteudo = resposta?.choices?.[0]?.message?.content || "{}";
-          uso = resposta.usage || null;
-        }
-
+        const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [url.signedUrl]);
         const baloes = lerBaloes(conteudo);
         await admin.from("paginas").update({
           baloes, modelo, status: "traduzida", erro: null, updated_at: new Date().toISOString(),
         }).eq("id", pagina.id);
-        return json({ baloes, modelo, provedor, uso });
+        return json({ baloes, modelo, provedor });
       } catch (err) {
         const msg = (err as Error).message || String(err);
         await admin.from("paginas").update({ status: "erro", erro: msg, updated_at: new Date().toISOString() }).eq("id", pagina.id);
         return json({ erro: msg }, 502);
       }
+    }
+
+    if (acao === "revisar") {
+      const provedor = await provedorDo(user.id);
+      if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexão IA." }, 400);
+      const { data: pagina } = await admin
+        .from("paginas")
+        .select("id, user_id, original_path, traduzida_path, baloes, capitulos(obras(idioma_destino, glossario))")
+        .eq("id", corpo.pagina_id).maybeSingle();
+      if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
+      if (!pagina.traduzida_path) return json({ erro: "Salve a página traduzida antes de revisar." }, 400);
+      const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
+      const obra: any = (pagina.capitulos as any)?.obras;
+      const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
+      const { data: u1 } = await admin.storage.from("obras").createSignedUrl(pagina.original_path, 900);
+      const { data: u2 } = await admin.storage.from("obras").createSignedUrl(pagina.traduzida_path, 900);
+      if (!u1 || !u2) throw new Error("Não consegui abrir as imagens da página.");
+      const sistema = promptRevisao({ destino: obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)", glossario: obra?.glossario || "", baloes: (pagina.baloes as any[]) || [] });
+      const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Revise a página traduzida e devolva só o JSON.", [u1.signedUrl, u2.signedUrl]);
+      const r = lerJson(conteudo);
+      const problemas = (Array.isArray(r.problemas) ? r.problemas : []).map((p: any) => ({
+        balao: Number.isInteger(Number(p.balao)) ? Number(p.balao) : null,
+        tipo: String(p.tipo || "outro"),
+        descricao: String(p.descricao || "").slice(0, 300),
+        correcao: p.correcao ? String(p.correcao).slice(0, 1000) : null,
+      }));
+      const faltando = (Array.isArray(r.faltando) ? r.faltando : []).map(normalizarBalao).filter((b: any) => b.traducao.trim());
+      return json({ ok: !!r.ok && !problemas.length && !faltando.length, nota: Number(r.nota) || null, problemas, faltando, modelo });
     }
 
     return json({ erro: "Ação desconhecida." }, 400);

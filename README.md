@@ -21,6 +21,12 @@ Site para traduzir **mangá, manhwa, manhua e comics** com IA da OpenAI (modelo 
 - No painel do botão de favorito: **⬇ ZIP deste**, **⬇ ZIP este + próximos** ou **⬇ Baixar marcados (ZIP)**.
 - Extensão para computador em `extensao/` (pacote pronto em `downloads/comix-zip-extensao.zip`): botão ⬇ flutuante no comix.to que baixa capítulos em ZIP/CBZ com `ComicInfo.xml`.
 
+## Qualidade da tradução
+- **Limpeza do texto original** (`js/limpeza.js`): o site encontra as letras de verdade em volta da caixa que a IA indicou (mesmo que ela erre a posição), apaga e **redesenha o fundo** — cor lisa em balões, preenchimento pelos vizinhos sobre desenho.
+- **Editor mostra o resultado final**: o que aparece no editor é exatamente a imagem que será salva. Caixa vermelha = sobrou texto ou a tradução não coube.
+- **🔍 Revisar** (página, capítulo ou obra inteira): a IA compara original × traduzida, corrige tradução ruim, apaga sobras, adiciona texto que faltou e marca com ⚠ o que precisar de você.
+- **Fontes** (`fonts/` + `js/fontes.js`): fontes de quadrinho guardadas no repositório (Comic Neue, Bangers, Luckiest Guy, Patrick Hand, Kalam, Permanent Marker, Noto Sans — licenças OFL/Apache na pasta). O site só carrega as que a página usa; dá para escolher uma por obra ou por balão, e usar qualquer fonte do Google Fonts (fica no cache do navegador).
+
 ## Como funciona
 - `index.html`, `css/`, `js/` — site estático (GitHub Pages).
 - **Supabase** (projeto `tradutor-de-obras`): Postgres com tabelas `obras`, `capitulos`, `paginas`, `configuracoes`, `chaves_api` (RLS: cada usuário só vê o que é dele) + bucket privado `obras` para as imagens.

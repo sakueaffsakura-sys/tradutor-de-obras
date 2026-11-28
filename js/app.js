@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { SUPABASE_URL, SUPABASE_KEY, BUCKET } from "./config.js";
-import { renderizar, canvasParaBlob, ajustarTexto, FONTE, FONTE_SFX, carregarFontes } from "./render.js";
+import { renderizar, canvasParaBlob, refinarBaloes, modoLimpeza, TIPOS_BALAO, MODOS_LIMPEZA } from "./render.js";
+import { opcoesFontes, fonteDoBalao, carregarFonte } from "./fontes.js";
 import { analisarArquivos, prepararImagem, obraDoHtml, normalizarObraComix, decodificar, bookmarklet } from "./importar.js";
 
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
@@ -11,7 +12,8 @@ let config = { modelo: "gpt-4o", idioma_destino: "Português (Brasil)" };
 const TIPOS = { manhwa: "Manhwa", manga: "Mangá", manhua: "Manhua", comic: "Comic", outro: "Outro" };
 const ORIGENS = ["auto", "Coreano", "Japonês", "Chinês", "Inglês", "Espanhol", "Indonésio", "Francês"];
 const DESTINOS = ["Português (Brasil)", "Português (Portugal)", "Inglês", "Espanhol"];
-const STATUS = { pendente: "Pendente", traduzindo: "Traduzindo…", traduzida: "Traduzida", salva: "Salva", erro: "Erro" };
+const STATUS = { pendente: "Pendente", traduzindo: "Traduzindo…", traduzida: "Traduzida", salva: "Salva", revisada: "Revisada ✔", atencao: "Revisar ⚠", erro: "Erro" };
+const PRONTAS = ["salva", "revisada", "atencao"];
 
 // ---------- utilidades ----------
 function h(tag, attrs = {}, ...filhos) {
@@ -158,6 +160,22 @@ function telaLogin() {
 }
 
 // ---------- obras ----------
+// Seletor de fonte: fontes guardadas no repositório + qualquer fonte do Google Fonts.
+function seletorFonte(atual = "", rotuloVazio = "Automática") {
+  const opcoes = opcoesFontes();
+  const conhecida = !atual || opcoes.some((o) => o.nome === atual);
+  const sel = h("select", {},
+    h("option", { value: "" }, rotuloVazio),
+    opcoes.map((o) => h("option", { value: o.nome, selected: o.nome === atual }, o.rotulo)),
+    h("option", { value: "__google", selected: !conhecida }, "Outra do Google Fonts…"));
+  const outra = h("input", { placeholder: "Nome no Google Fonts (ex.: Roboto Condensed)", value: conhecida ? "" : atual.replace(/^Google:\s*/i, ""), hidden: conhecida });
+  sel.onchange = () => { outra.hidden = sel.value !== "__google"; };
+  const caixa = h("div", { class: "seletor-fonte" }, sel, outra);
+  caixa.valor = () => (sel.value === "__google" ? (outra.value.trim() ? `Google: ${outra.value.trim()}` : "") : sel.value);
+  caixa.aoMudar = (fn) => { sel.addEventListener("change", fn); outra.addEventListener("change", fn); };
+  return caixa;
+}
+
 function formObra(obra = null, aoSalvar) {
   const f = {
     titulo: h("input", { required: true, value: obra?.titulo || "", placeholder: "Ex.: Solo Leveling" }),
@@ -167,6 +185,7 @@ function formObra(obra = null, aoSalvar) {
     descricao: h("textarea", { rows: 3, placeholder: "Sinopse (opcional)" }, obra?.descricao || ""),
     glossario: h("textarea", { rows: 4, placeholder: "Um por linha. Ex.:\n성진우 = Sung Jinwoo\n헌터 = Caçador" }, obra?.glossario || ""),
     capa: h("input", { type: "file", accept: "image/*" }),
+    fonte: seletorFonte(obra?.fonte || "", "Automática (por tipo de balão)"),
   };
   const btn = h("button", { class: "btn primario", type: "submit" }, obra ? "Salvar alterações" : "Criar obra");
   const form = h("form", {
@@ -178,6 +197,7 @@ function formObra(obra = null, aoSalvar) {
         const dados = {
           titulo: f.titulo.value.trim(), tipo: f.tipo.value, idioma_origem: f.origem.value,
           idioma_destino: f.destino.value, descricao: f.descricao.value.trim() || null, glossario: f.glossario.value.trim() || null,
+          fonte: f.fonte.valor() || null,
         };
         let salvo = obra
           ? checar(await sb.from("obras").update(dados).eq("id", obra.id).select().single())
@@ -204,6 +224,7 @@ function formObra(obra = null, aoSalvar) {
     h("label", {}, "Traduzir para", f.destino),
     h("label", {}, "Descrição", f.descricao),
     h("label", {}, "Glossário de nomes e termos", h("small", {}, "A IA vai usar sempre estes termos — deixa a tradução consistente."), f.glossario),
+    h("label", {}, "Fonte da tradução", h("small", {}, "As fontes ficam guardadas no site; outras podem vir do Google Fonts (ex.: Google: Roboto)."), f.fonte),
     h("label", {}, "Capa", f.capa),
     btn,
   );
@@ -270,10 +291,14 @@ async function telaObra(id) {
   btnCap.onclick = () => { area.replaceChildren(formCapitulo(obra, proximo)); area.scrollIntoView({ behavior: "smooth" }); };
   const btnImportar = h("button", { class: "btn primario" }, "📦 Importar CBZ/ZIP");
   btnImportar.onclick = () => { area.replaceChildren(importadorCapitulos(obra, caps)); area.scrollIntoView({ behavior: "smooth" }); };
-  const pendentes = caps.reduce((n, c) => n + c.paginas.filter((p) => p.status !== "salva").length, 0);
+  const pendentes = caps.reduce((n, c) => n + c.paginas.filter((p) => !PRONTAS.includes(p.status)).length, 0);
   const btnTraduzirTudo = h("button", { class: "btn" }, `✨ Traduzir pendentes (${pendentes} pág.)`);
   btnTraduzirTudo.disabled = !pendentes;
   btnTraduzirTudo.onclick = () => { area.replaceChildren(painelTraduzirObra(obra)); area.scrollIntoView({ behavior: "smooth" }); };
+  const paraRevisar = caps.reduce((n, c) => n + c.paginas.filter((p) => ["salva", "atencao"].includes(p.status)).length, 0);
+  const comAtencao = caps.reduce((n, c) => n + c.paginas.filter((p) => p.status === "atencao").length, 0);
+  const btnRevisarObra = h("button", { class: "btn" }, `🔍 Revisar obra${paraRevisar ? ` (${paraRevisar} pág.)` : ""}`);
+  btnRevisarObra.onclick = () => { area.replaceChildren(painelTraduzirObra(obra, "revisar")); area.scrollIntoView({ behavior: "smooth" }); };
 
   tela(
     h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › ", obra.titulo),
@@ -285,18 +310,20 @@ async function telaObra(id) {
         obra.descricao && h("p", { class: "desc-obra", title: "Toque para ver tudo", onclick: (e) => e.currentTarget.classList.toggle("aberta") }, obra.descricao),
         obra.glossario && h("details", {}, h("summary", {}, "Glossário"), h("pre", {}, obra.glossario)),
         obra.fonte_url && h("p", {}, h("a", { href: obra.fonte_url, target: "_blank", rel: "noopener" }, "Página original ↗")),
-        h("div", { class: "linha" }, btnImportar, btnCap, btnTraduzirTudo, btnEditar, btnApagar),
+        comAtencao ? h("p", { class: "alerta" }, `⚠ ${comAtencao} página(s) marcadas para você conferir.`) : null,
+        h("div", { class: "linha" }, btnImportar, btnCap, btnTraduzirTudo, btnRevisarObra, btnEditar, btnApagar),
       ),
     ),
     h("h2", {}, "Capítulos"),
     caps.length
       ? h("div", { class: "lista-caps" }, caps.map((c) => {
           const total = c.paginas.length;
-          const prontas = c.paginas.filter((p) => p.status === "salva").length;
+          const prontas = c.paginas.filter((p) => PRONTAS.includes(p.status)).length;
+          const atencao = c.paginas.filter((p) => p.status === "atencao").length;
           return h("a", { class: "cap cartao", href: `#/capitulo/${c.id}` },
             h("strong", {}, `Capítulo ${Number(c.numero)}`, c.titulo ? ` — ${c.titulo}` : ""),
             h("span", { class: "barra" }, h("i", { style: `width:${total ? (prontas / total) * 100 : 0}%` })),
-            h("small", {}, `${prontas}/${total} páginas traduzidas`));
+            h("small", {}, `${prontas}/${total} páginas traduzidas${atencao ? ` · ⚠ ${atencao} para conferir` : ""}`));
         }))
       : h("p", { class: "vazio" }, "Nenhum capítulo. Use “📦 Importar CBZ/ZIP” ou “+ Novo capítulo”."),
     area,
@@ -360,20 +387,101 @@ function seletorModelo(atual) {
 
 async function traduzirESalvar(pagina, obra, modelo) {
   const r = await chamar("traduzir", { pagina_id: pagina.id, modelo });
-  await salvarImagemTraduzida({ ...pagina, baloes: r.baloes }, obra);
-  return r;
+  const img = await carregarImagem(pagina.original_path);
+  // ajusta as caixas às letras reais da imagem (a IA erra as posições)
+  const baloes = refinarBaloes(img, r.baloes || []);
+  const salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+  URL.revokeObjectURL(img.src);
+  return { ...r, baloes, relatorio: salvo.relatorio };
 }
 
-async function salvarImagemTraduzida(pagina, obra) {
-  const img = await carregarImagem(pagina.original_path);
-  const canvas = await renderizar(img, pagina.baloes || [], { maiusculas: !!pagina.maiusculas });
-  URL.revokeObjectURL(img.src);
+// Gera a imagem final, guarda no armazenamento e atualiza a página no banco.
+async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, revisao } = {}) {
+  const img = imgPronta || await carregarImagem(pagina.original_path);
+  const canvas = await renderizar(img, pagina.baloes || [], { maiusculas: !!pagina.maiusculas, fontePadrao: obra?.fonte });
+  if (!imgPronta) URL.revokeObjectURL(img.src);
   const blob = await canvasParaBlob(canvas);
-  const path = `${usuario.id}/${obra.id}/${pagina.capitulo_id}/traduzidas/${String(pagina.ordem).padStart(3, "0")}-${pagina.id.slice(0, 8)}.jpg`;
+  const path = `${usuario.id}/${obra.id}/${pagina.capitulo_id}/traduzidas/${String(pagina.ordem).padStart(3, "0")}-${pagina.id.slice(0, 8)}-${Date.now().toString(36)}.jpg`;
   checar(await sb.storage.from(BUCKET).upload(path, blob, { upsert: true, contentType: "image/jpeg" }));
-  cacheUrl.delete(path);
-  checar(await sb.from("paginas").update({ traduzida_path: path, status: "salva", baloes: pagina.baloes, updated_at: new Date().toISOString() }).eq("id", pagina.id));
-  return path;
+  const dados = { traduzida_path: path, status: status || "salva", baloes: pagina.baloes, updated_at: new Date().toISOString() };
+  if (revisao !== undefined) dados.revisao = revisao;
+  checar(await sb.from("paginas").update(dados).eq("id", pagina.id));
+  if (pagina.traduzida_path && pagina.traduzida_path !== path) {
+    sb.storage.from(BUCKET).remove([pagina.traduzida_path]).catch(() => {});
+    cacheUrl.delete(pagina.traduzida_path);
+  }
+  pagina.traduzida_path = path;
+  return { path, relatorio: canvas.relatorio || [] };
+}
+
+// Problemas que o próprio site consegue ver, sem IA.
+function problemasLocais(relatorio, baloes) {
+  const lista = [];
+  relatorio.forEach((r) => {
+    const b = baloes[r.indice];
+    if (!b) return;
+    if (r.vazio && b.original) lista.push({ balao: r.indice, tipo: "vazio", descricao: "Balão sem tradução." });
+    if (r.restos) lista.push({ balao: r.indice, tipo: "sobrou_original", descricao: "Pode ter sobrado texto original perto deste balão." });
+    if (!r.coube) lista.push({ balao: r.indice, tipo: "layout", descricao: `O texto não coube no balão (fonte no mínimo: ${r.tamanho}px). Encurte o texto ou aumente a caixa.` });
+  });
+  return lista;
+}
+
+// Revisão completa de uma página: confere localmente + IA compara original x traduzida,
+// aplica correções automáticas, redesenha e salva. Resultado: "revisada" ou "atencao".
+async function revisarPagina(pagina, obra, modelo, aoPasso) {
+  if (!pagina.baloes?.length && !PRONTAS.includes(pagina.status)) throw new Error("Traduza a página antes de revisar.");
+  const img = await carregarImagem(pagina.original_path);
+  try {
+    let baloes = (pagina.baloes || []).map((b) => ({ ...b }));
+    aoPasso?.("conferindo");
+    // 1) desenha e salva a versão atual (garante que a IA veja o resultado de verdade)
+    let salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+    // 2) correção automática do que dá para ver sem IA: sobra de texto -> amplia a área de limpeza
+    let mudou = false;
+    for (const r of salvo.relatorio) {
+      const b = baloes[r.indice];
+      if (r.restos && b && modoLimpeza(b) === "auto") { ampliarLimpeza(b); mudou = true; }
+    }
+    if (mudou) salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+    // 3) revisão da IA
+    aoPasso?.("IA revisando");
+    const r = await chamar("revisar", { pagina_id: pagina.id, modelo });
+    const aplicados = [];
+    for (const p of r.problemas || []) {
+      const b = p.balao != null ? baloes[p.balao] : null;
+      if (p.tipo === "traducao" && b && p.correcao) { b.traducao = p.correcao; aplicados.push(p); }
+      else if (p.tipo === "sobrou_original" && b) {
+        if (b.ampliado >= 2 || modoLimpeza(b) !== "auto") b.limpeza = "caixa"; else ampliarLimpeza(b);
+        aplicados.push(p);
+      }
+    }
+    if (r.faltando?.length) {
+      baloes = baloes.concat(refinarBaloes(img, r.faltando));
+      aplicados.push(...r.faltando.map(() => ({ tipo: "faltando", descricao: "Texto que faltava foi adicionado." })));
+    }
+    if (aplicados.length) {
+      aoPasso?.("corrigindo");
+      salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+    }
+    const locais = problemasLocais(salvo.relatorio, baloes);
+    const pendentes = [...locais, ...(r.problemas || []).filter((p) => !aplicados.includes(p))];
+    const revisao = { quando: new Date().toISOString(), nota: r.nota, modelo: r.modelo, corrigidos: aplicados, pendentes };
+    const status = pendentes.length ? "atencao" : "revisada";
+    checar(await sb.from("paginas").update({ status, revisao }).eq("id", pagina.id));
+    Object.assign(pagina, { baloes, status, revisao });
+    return { status, revisao };
+  } finally {
+    URL.revokeObjectURL(img.src);
+  }
+}
+
+function ampliarLimpeza(b) {
+  const tx = b.tw ? b.tx : b.x, ty = b.tw ? b.ty : b.y, tw = b.tw || b.w, th = b.th || b.h;
+  const fx = tw * 0.2, fy = th * 0.25;
+  b.tx = Math.max(0, tx - fx); b.ty = Math.max(0, ty - fy);
+  b.tw = Math.min(100 - b.tx, tw + fx * 2); b.th = Math.min(100 - b.ty, th + fy * 2);
+  b.ampliado = (b.ampliado || 0) + 1;
 }
 
 async function telaCapitulo(id) {
@@ -389,45 +497,39 @@ async function telaCapitulo(id) {
   const grade = h("div", { class: "grade-paginas" });
 
   const desenhar = () => grade.replaceChildren(...paginas.map((p) =>
-    h("a", { class: `pagina st-${p.status}`, href: `#/pagina/${p.id}`, title: p.erro || "" },
+    h("a", { class: `pagina st-${p.status}`, href: `#/pagina/${p.id}`, title: p.erro || (p.revisao?.pendentes || []).map((x) => x.descricao).join("\n") },
       imgAssinada(p.traduzida_path || p.original_path),
       h("span", { class: "num" }, p.ordem),
       h("span", { class: "status" }, STATUS[p.status] || p.status))));
   desenhar();
 
+  const revisarDepois = h("input", { type: "checkbox" });
+  const btnRevisar = h("button", { class: "btn" }, "🔍 Revisar tudo");
+  const atualizarProgresso = (frac, texto) => { progresso.hidden = false; $("i", progresso).style.width = `${frac * 100}%`; $("small", progresso).textContent = texto; };
+  const recarregar = async () => { paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", id).order("ordem")); desenhar(); };
+  const travar = (sim) => { btnTudo.disabled = sim; btnRevisar.disabled = sim; };
+
   btnTudo.onclick = async () => {
-    const fila = paginas.filter((p) => refazer.checked || !["salva", "traduzida"].includes(p.status));
-    const soSalvar = refazer.checked ? [] : paginas.filter((p) => p.status === "traduzida");
-    if (!fila.length && !soSalvar.length) return aviso("Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
-    btnTudo.disabled = true;
-    progresso.hidden = false;
-    let feitas = 0, erros = 0;
-    const total = fila.length + soSalvar.length;
-    const atualizar = () => {
-      $("i", progresso).style.width = `${(feitas / total) * 100}%`;
-      $("small", progresso).textContent = `${feitas}/${total} páginas${erros ? ` · ${erros} com erro` : ""}`;
-    };
-    atualizar();
-    for (const p of soSalvar) {
-      try { await salvarImagemTraduzida(p, obra); } catch { erros++; }
-      feitas++; atualizar();
-    }
-    // traduz 2 páginas por vez, em ordem
-    const tarefas = [...fila];
-    const trabalhador = async () => {
-      while (tarefas.length) {
-        const p = tarefas.shift();
-        p.status = "traduzindo"; desenhar();
-        try { await traduzirESalvar(p, obra, modelo.value); }
-        catch (e) { erros++; p.erro = e.message; if (/OpenAI \((401|429)\)/.test(e.message)) { aviso(e.message, "erro"); tarefas.length = 0; } }
-        feitas++; atualizar();
-        paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", id).order("ordem"));
-        desenhar();
-      }
-    };
-    await Promise.all([trabalhador(), trabalhador()]);
-    btnTudo.disabled = false;
-    aviso(erros ? `Concluído com ${erros} erro(s). Abra as páginas marcadas para ver.` : "Capítulo traduzido e salvo!", erros ? "erro" : "");
+    const fila = paginas.filter((p) => refazer.checked || !PRONTAS.includes(p.status));
+    if (!fila.length) return aviso("Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
+    travar(true);
+    const r = await traduzirLote(fila, obra, modelo.value, (f, t, e) => { atualizarProgresso(f / t, `${f}/${t} páginas${e ? ` · ${e} com erro` : ""}`); recarregar(); }, { revisar: revisarDepois.checked, refazer: refazer.checked });
+    await recarregar();
+    travar(false);
+    if (r.parado) aviso(r.parado, "erro");
+    else aviso(r.erros ? `Concluído com ${r.erros} erro(s). Abra as páginas marcadas para ver.` : "Capítulo traduzido e salvo!", r.erros ? "erro" : "");
+  };
+
+  btnRevisar.onclick = async () => {
+    const fila = paginas.filter((p) => PRONTAS.includes(p.status) || p.status === "traduzida");
+    if (!fila.length) return aviso("Nenhuma página traduzida para revisar.");
+    travar(true);
+    const r = await revisarLote(fila, obra, modelo.value, (f, t, e) => { atualizarProgresso(f / t, `Revisando ${f}/${t}${e ? ` · ${e} com erro` : ""}`); recarregar(); });
+    await recarregar();
+    travar(false);
+    const atencao = paginas.filter((p) => p.status === "atencao").length;
+    if (r.parado) aviso(r.parado, "erro");
+    else aviso(atencao ? `Revisão feita: ${atencao} página(s) precisam da sua olhada (marcadas com ⚠).` : "Revisão feita: tudo certo!", atencao ? "erro" : "");
   };
 
   const maisPaginas = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
@@ -458,7 +560,9 @@ async function telaCapitulo(id) {
     h("section", { class: "cartao barra-acoes" },
       h("label", { class: "inline" }, "Modelo", modelo),
       h("label", { class: "inline check" }, refazer, "refazer as já traduzidas"),
+      h("label", { class: "inline check" }, revisarDepois, "revisar depois de traduzir"),
       btnTudo,
+      btnRevisar,
       progresso,
     ),
     grade,
@@ -466,7 +570,7 @@ async function telaCapitulo(id) {
   );
 }
 
-// ---------- editor de página ----------
+// ---------- editor de página (mostra exatamente o resultado final) ----------
 async function telaPagina(id) {
   tela(h("div", { class: "carregando" }, "Abrindo página…"));
   const pagina = checar(await sb.from("paginas").select("*, capitulos(id, numero, obras(*))").eq("id", id).single());
@@ -474,49 +578,63 @@ async function telaPagina(id) {
   const vizinhas = checar(await sb.from("paginas").select("id, ordem").eq("capitulo_id", cap.id).order("ordem"));
   const idx = vizinhas.findIndex((v) => v.id === id);
   const ant = vizinhas[idx - 1], prox = vizinhas[idx + 1];
+  const imgOriginal = await carregarImagem(pagina.original_path);
 
   let baloes = (pagina.baloes || []).map((b) => ({ ...b }));
-  let selecionado = null;
-  let alterado = false;
+  let selecionado = null, alterado = false, verOriginal = false, relatorio = [];
 
-  const img = h("img", { class: "original", alt: "" });
+  const previa = h("canvas", { class: "previa" });
   const camada = h("div", { class: "camada" });
-  img.onload = () => !verTraduzida && desenharCamada();
-  const palco = h("div", { class: "palco" }, img, camada);
+  const palco = h("div", { class: "palco" }, previa, camada);
   const lista = h("div", { class: "lista-baloes" });
+  const caixaRevisao = h("div", { class: "revisao" });
   const maiusculas = h("input", { type: "checkbox" });
-  let verTraduzida = false;
-
-  urlAssinada(pagina.original_path).then((u) => (img.src = u));
-  await carregarFontes();
+  const btnSalvar = h("button", { class: "btn sucesso" }, "💾 Salvar");
+  const etiqueta = h("span", { class: `etiqueta st-${pagina.status}` }, STATUS[pagina.status] || pagina.status);
 
   function marcar() { alterado = true; btnSalvar.classList.add("pulsar"); }
 
-  function ajustarDiv(div, b) {
-    const rect = camada.getBoundingClientRect();
-    const w = (b.w / 100) * rect.width, hh = (b.h / 100) * rect.height;
-    const sfx = b.tipo === "sfx";
-    const ctx = ajustarDiv.ctx || (ajustarDiv.ctx = document.createElement("canvas").getContext("2d"));
-    const texto = maiusculas.checked ? (b.traducao || "").toUpperCase() : b.traducao || "";
-    const { tam } = ajustarTexto(ctx, texto || " ", w * 0.94, hh * 0.94, sfx ? FONTE_SFX : FONTE, b.escala || 1, !sfx);
-    const t = $(".txt", div);
-    t.textContent = texto;
-    t.style.fontSize = tam + "px";
-    t.style.fontFamily = sfx ? FONTE_SFX : FONTE;
-    t.style.fontWeight = sfx ? "400" : "700";
+  // ----- prévia (o mesmo desenho que vai para a imagem final) -----
+  let pedido = 0, timer = null;
+  async function redesenhar() {
+    const meu = ++pedido;
+    const c = verOriginal ? null : await renderizar(imgOriginal, baloes, { maiusculas: maiusculas.checked, fontePadrao: obra.fonte });
+    if (meu !== pedido) return;
+    const W = imgOriginal.naturalWidth, H = imgOriginal.naturalHeight;
+    if (previa.width !== W || previa.height !== H) { previa.width = W; previa.height = H; }
+    const ctx = previa.getContext("2d");
+    if (c) { ctx.drawImage(c, 0, 0); relatorio = c.relatorio || []; }
+    else ctx.drawImage(imgOriginal, 0, 0);
+    marcarProblemas();
+  }
+  const agendar = (ms = 180) => { clearTimeout(timer); timer = setTimeout(redesenhar, ms); };
+
+  function marcarProblemas() {
+    camada.querySelectorAll(".balao").forEach((d, i) => {
+      const r = relatorio[i];
+      d.classList.toggle("problema", !!r && (!r.coube || r.restos > 0));
+      d.title = r ? [r.restos ? "pode ter sobrado texto original" : "", !r.coube ? "o texto não coube" : ""].filter(Boolean).join(" · ") : "";
+    });
+    lista.querySelectorAll(".item").forEach((d, i) => {
+      const r = relatorio[i];
+      const aviso2 = d.querySelector(".aviso-item");
+      if (!aviso2) return;
+      aviso2.textContent = r ? [r.restos ? "⚠ pode ter sobrado texto original" : "", !r.coube ? `⚠ não coube (fonte ${r.tamanho}px)` : ""].filter(Boolean).join(" · ") : "";
+    });
   }
 
+  // ----- caixas arrastáveis -----
   function desenharCamada() {
     camada.replaceChildren(...baloes.map((b, i) => {
       const div = h("div", {
-        class: `balao ${b.tipo === "sfx" ? "sfx" : ""} ${(b.fundo ?? b.tipo !== "sfx") ? "" : "sem-fundo"} ${selecionado === i ? "sel" : ""}`,
+        class: `balao ${selecionado === i ? "sel" : ""}`,
         style: `left:${b.x}%;top:${b.y}%;width:${b.w}%;height:${b.h}%`,
-      }, h("span", { class: "txt" }), h("span", { class: "alca" }), h("span", { class: "n" }, i + 1));
+      }, h("span", { class: "alca" }), h("span", { class: "n" }, i + 1));
       arrastar(div, b, i);
-      requestAnimationFrame(() => ajustarDiv(div, b));
       return div;
     }));
-    camada.hidden = verTraduzida;
+    camada.hidden = verOriginal;
+    marcarProblemas();
   }
 
   function arrastar(div, b, i) {
@@ -532,10 +650,9 @@ async function telaPagina(id) {
         if (redim) { b.w = Math.max(2, Math.min(100 - b.x, b0.w + dx)); b.h = Math.max(1, Math.min(100 - b.y, b0.h + dy)); }
         else { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = Math.max(0, Math.min(100 - b.h, b0.y + dy)); }
         Object.assign(div.style, { left: b.x + "%", top: b.y + "%", width: b.w + "%", height: b.h + "%" });
-        if (redim) ajustarDiv(div, b);
-        marcar();
+        marcar(); agendar(250);
       };
-      const soltar = () => { div.removeEventListener("pointermove", mover); div.removeEventListener("pointerup", soltar); };
+      const soltar = () => { div.removeEventListener("pointermove", mover); div.removeEventListener("pointerup", soltar); agendar(0); };
       div.addEventListener("pointermove", mover);
       div.addEventListener("pointerup", soltar);
     });
@@ -547,29 +664,51 @@ async function telaPagina(id) {
     lista.querySelectorAll(".item").forEach((d, j) => d.classList.toggle("sel", j === i));
   }
 
+  // ----- lista de balões -----
   function desenharLista() {
     if (!baloes.length) {
-      lista.replaceChildren(h("p", { class: "vazio" }, pagina.status === "erro" ? `Erro: ${pagina.erro}` : "Ainda sem tradução. Clique em “Traduzir com IA”."));
+      lista.replaceChildren(h("p", { class: "vazio" }, pagina.status === "erro" ? `Erro: ${pagina.erro}` : "Ainda sem tradução. Toque em “Traduzir com IA”."));
       return;
     }
     lista.replaceChildren(...baloes.map((b, i) => {
       const area = h("textarea", { rows: 2 }, b.traducao);
-      area.oninput = () => { b.traducao = area.value; marcar(); const d = camada.children[i]; if (d) ajustarDiv(d, b); };
-      const tipo = h("select", {}, ["fala", "pensamento", "narracao", "placa", "sfx"].map((t) => h("option", { value: t, selected: b.tipo === t }, t)));
-      tipo.onchange = () => { b.tipo = tipo.value; marcar(); desenharCamada(); };
-      const fundo = h("input", { type: "checkbox", checked: b.fundo ?? b.tipo !== "sfx" });
-      fundo.onchange = () => { b.fundo = fundo.checked; marcar(); desenharCamada(); };
-      const escala = h("input", { type: "range", min: 0.5, max: 1.6, step: 0.05, value: b.escala || 1 });
-      escala.oninput = () => { b.escala = Number(escala.value); marcar(); const d = camada.children[i]; if (d) ajustarDiv(d, b); };
+      area.oninput = () => { b.traducao = area.value; marcar(); agendar(); };
+      const tipo = h("select", {}, TIPOS_BALAO.map((t) => h("option", { value: t, selected: (b.tipo || "fala") === t }, t)));
+      tipo.onchange = () => { b.tipo = tipo.value; marcar(); agendar(0); };
+      const limpeza = h("select", {}, Object.entries(MODOS_LIMPEZA).map(([v, t]) => h("option", { value: v, selected: modoLimpeza(b) === v }, t)));
+      limpeza.onchange = () => { b.limpeza = limpeza.value; marcar(); agendar(0); };
+      const fonte = seletorFonte(b.fonte || "", `Fonte padrão (${fonteDoBalao({ ...b, fonte: null }, obra.fonte).replace("TDO ", "")})`);
+      fonte.aoMudar(() => { b.fonte = fonte.valor() || null; marcar(); agendar(0); });
+      const escala = h("input", { type: "range", min: 0.5, max: 1.8, step: 0.05, value: b.escala || 1 });
+      escala.oninput = () => { b.escala = Number(escala.value); marcar(); agendar(); };
+      const cor = h("select", {}, [["", "cor automática"], ["#111111", "texto escuro"], ["#ffffff", "texto claro"]].map(([v, t]) => h("option", { value: v, selected: (b.cor_texto || "") === v }, t)));
+      cor.onchange = () => { b.cor_texto = cor.value || null; marcar(); agendar(0); };
       const del = h("button", { class: "link perigo", type: "button" }, "remover");
-      del.onclick = () => { baloes.splice(i, 1); selecionado = null; marcar(); desenharCamada(); desenharLista(); };
+      del.onclick = () => { baloes.splice(i, 1); selecionado = null; marcar(); desenharCamada(); desenharLista(); agendar(0); };
       return h("div", { class: `item ${selecionado === i ? "sel" : ""}`, onclick: () => selecionar(i) },
-        h("div", { class: "item-topo" }, h("b", {}, i + 1), tipo, h("label", { class: "check" }, fundo, "cobrir"), h("label", { class: "check" }, "tam", escala), del),
+        h("div", { class: "item-topo" }, h("b", {}, i + 1), tipo, del),
         b.original && h("p", { class: "orig" }, b.original),
-        area);
+        area,
+        h("div", { class: "item-opcoes" }, limpeza, cor, h("label", { class: "check" }, "tamanho", escala)),
+        fonte,
+        h("small", { class: "aviso-item" }));
     }));
+    marcarProblemas();
   }
 
+  function mostrarRevisao(rev) {
+    if (!rev) { caixaRevisao.replaceChildren(); etiqueta.className = `etiqueta st-${pagina.status}`; etiqueta.textContent = STATUS[pagina.status] || pagina.status; return; }
+    const itens = (l) => l.map((p) => h("li", {}, p.balao != null ? `Balão ${p.balao + 1}: ` : "", p.descricao || p.tipo));
+    caixaRevisao.replaceChildren(...[
+      h("p", { class: rev.pendentes?.length ? "alerta" : "estado ok" },
+        rev.pendentes?.length ? `⚠ Revisão: ${rev.pendentes.length} ponto(s) para conferir` : "✔ Revisão: tudo certo", rev.nota ? ` · nota ${rev.nota}/10` : ""),
+      rev.pendentes?.length ? h("ul", {}, itens(rev.pendentes)) : null,
+      rev.corrigidos?.length ? h("details", {}, h("summary", {}, `${rev.corrigidos.length} correção(ões) automática(s)`), h("ul", {}, itens(rev.corrigidos))) : null].filter(Boolean));
+    etiqueta.className = `etiqueta st-${pagina.status}`;
+    etiqueta.textContent = STATUS[pagina.status] || pagina.status;
+  }
+
+  // ----- ações -----
   const modelo = seletorModelo(pagina.modelo || config.modelo);
   const btnIA = h("button", { class: "btn primario" }, "✨ Traduzir com IA");
   btnIA.onclick = async () => {
@@ -577,57 +716,72 @@ async function telaPagina(id) {
     const fim = botaoCarregando(btnIA, "Traduzindo… (pode levar ~30 s)");
     try {
       const r = await chamar("traduzir", { pagina_id: id, modelo: modelo.value });
-      baloes = r.baloes;
+      baloes = refinarBaloes(imgOriginal, r.baloes || []);
       pagina.status = "traduzida";
-      marcar(); desenharCamada(); desenharLista();
-      aviso(`${baloes.length} texto(s) traduzido(s) com ${r.modelo}. Revise e salve.`);
+      marcar(); desenharCamada(); desenharLista(); await redesenhar();
+      aviso(`${baloes.length} texto(s) traduzido(s) com ${r.modelo}. Confira e salve.`);
     } catch (e) { aviso(e.message, "erro"); }
     fim();
   };
 
   const btnNovo = h("button", { class: "btn" }, "+ Balão");
-  btnNovo.onclick = () => { baloes.push({ x: 35, y: 10, w: 30, h: 8, tipo: "fala", original: "", traducao: "Texto" }); selecionado = baloes.length - 1; marcar(); desenharCamada(); desenharLista(); };
+  btnNovo.onclick = () => {
+    baloes.push({ x: 35, y: 10, w: 30, h: 8, tipo: "fala", limpeza: "nenhuma", original: "", traducao: "Texto" });
+    selecionado = baloes.length - 1; marcar(); desenharCamada(); desenharLista(); agendar(0);
+  };
 
-  const btnSalvar = h("button", { class: "btn sucesso" }, "💾 Salvar tradução");
+  async function salvar() {
+    const r = await salvarImagemTraduzida({ ...pagina, baloes, maiusculas: maiusculas.checked }, obra, { img: imgOriginal, status: "salva", revisao: null });
+    pagina.baloes = baloes; pagina.status = "salva"; pagina.revisao = null;
+    alterado = false; btnSalvar.classList.remove("pulsar");
+    mostrarRevisao(null);
+    return r;
+  }
   btnSalvar.onclick = async () => {
     const fim = botaoCarregando(btnSalvar, "Salvando…");
     try {
-      const path = await salvarImagemTraduzida({ ...pagina, baloes, maiusculas: maiusculas.checked }, obra);
-      pagina.traduzida_path = path;
-      alterado = false; btnSalvar.classList.remove("pulsar");
-      aviso("Página salva na biblioteca!");
+      const r = await salvar();
+      const probs = problemasLocais(r.relatorio, baloes);
+      aviso(probs.length ? `Salvo, mas ${probs.length} balão(ões) com aviso — veja os marcados em vermelho.` : "Página salva!", probs.length ? "erro" : "");
     } catch (e) { aviso(e.message, "erro"); }
     fim();
   };
 
-  const btnVer = h("button", { class: "btn" }, "👁 Ver resultado");
-  btnVer.onclick = async () => {
-    verTraduzida = !verTraduzida;
-    btnVer.textContent = verTraduzida ? "✏️ Voltar a editar" : "👁 Ver resultado";
-    if (verTraduzida) {
-      const original = await carregarImagem(pagina.original_path);
-      const c = await renderizar(original, baloes, { maiusculas: maiusculas.checked });
-      img.src = c.toDataURL("image/jpeg", 0.9);
-    } else {
-      img.src = await urlAssinada(pagina.original_path);
-    }
-    camada.hidden = verTraduzida;
+  const btnRevisar = h("button", { class: "btn" }, "🔍 Revisar");
+  btnRevisar.onclick = async () => {
+    if (!baloes.length) return aviso("Traduza a página primeiro.");
+    const fim = botaoCarregando(btnRevisar, "Revisando…");
+    try {
+      if (alterado || !pagina.traduzida_path) await salvar();
+      const r = await revisarPagina(pagina, obra, modelo.value, (passo) => (btnRevisar.textContent = `🔍 ${passo}…`));
+      baloes = pagina.baloes.map((b) => ({ ...b }));
+      alterado = false; btnSalvar.classList.remove("pulsar");
+      desenharCamada(); desenharLista(); await redesenhar();
+      mostrarRevisao(r.revisao);
+      aviso(r.status === "revisada" ? "Revisão: tudo certo!" : "Revisão feita — confira os pontos marcados.", r.status === "revisada" ? "" : "erro");
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
+  };
+
+  const btnVer = h("button", { class: "btn" }, "👁 Original");
+  btnVer.onclick = () => {
+    verOriginal = !verOriginal;
+    btnVer.textContent = verOriginal ? "✏️ Tradução" : "👁 Original";
+    camada.hidden = verOriginal;
+    redesenhar();
   };
 
   const btnBaixar = h("button", { class: "btn" }, "⬇ Baixar");
   btnBaixar.onclick = async () => {
-    const original = await carregarImagem(pagina.original_path);
-    const c = await renderizar(original, baloes, { maiusculas: maiusculas.checked });
+    const c = await renderizar(imgOriginal, baloes, { maiusculas: maiusculas.checked, fontePadrao: obra.fonte });
     const url = URL.createObjectURL(await canvasParaBlob(c));
     const a = h("a", { href: url, download: `${obra.titulo}-cap${Number(cap.numero)}-p${pagina.ordem}.jpg` });
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
-  maiusculas.onchange = () => camada.querySelectorAll(".balao").forEach((d, i) => ajustarDiv(d, baloes[i]));
+  maiusculas.onchange = () => agendar(0);
   const sair = (destino) => () => { if (!alterado || confirm("Há alterações não salvas. Sair mesmo assim?")) location.hash = destino; };
-
-  window.onresize = () => camada.querySelectorAll(".balao").forEach((d, i) => baloes[i] && ajustarDiv(d, baloes[i]));
 
   tela(
     h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › ", h("a", { href: `#/obra/${obra.id}` }, obra.titulo), " › ", h("a", { href: `#/capitulo/${cap.id}` }, `Cap. ${Number(cap.numero)}`), " › ", `Página ${pagina.ordem}`),
@@ -635,26 +789,33 @@ async function telaPagina(id) {
       h("div", { class: "editor-palco" },
         h("div", { class: "linha nav-pag" },
           h("button", { class: "btn", disabled: !ant, onclick: ant && sair(`#/pagina/${ant?.id}`) }, "‹ Anterior"),
-          h("span", {}, `${idx + 1} / ${vizinhas.length}`),
+          h("span", {}, `${idx + 1} / ${vizinhas.length}`, " ", etiqueta),
           h("button", { class: "btn", disabled: !prox, onclick: prox && sair(`#/pagina/${prox?.id}`) }, "Próxima ›")),
         palco,
-        h("p", { class: "dica" }, "Arraste os balões para mover; puxe o canto para redimensionar.")),
+        h("p", { class: "dica" }, "Você vê o resultado final. Arraste a caixa para mover o texto; puxe o canto amarelo para mudar o tamanho. Caixa vermelha = algo para conferir.")),
       h("aside", { class: "editor-lado cartao" },
         h("label", {}, "Modelo de IA", modelo),
         h("div", { class: "linha" }, btnIA, btnNovo),
         h("label", { class: "check" }, maiusculas, "Texto em MAIÚSCULAS"),
+        caixaRevisao,
         lista,
-        h("div", { class: "linha fixo" }, btnSalvar, btnVer, btnBaixar)),
+        h("div", { class: "linha fixo" }, btnSalvar, btnRevisar, btnVer, btnBaixar)),
     ),
   );
+  desenharCamada();
   desenharLista();
+  mostrarRevisao(pagina.revisao);
+  await redesenhar();
 }
 
 // ---------- tradução em lote ----------
 const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Traduz e salva páginas (2 por vez). Para tudo se a chave for inválida ou o crédito acabar.
-async function traduzirLote(paginas, obra, modelo, aoProgresso) {
+const ERRO_FATAL = /OpenAI \(401\)|quota|billing|Conecte sua conta|limite de uso do seu plano|expirou/i;
+
+// Traduz e salva páginas (2 por vez). Para tudo se a conta/chave falhar ou o limite acabar.
+async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = false, refazer = false } = {}) {
   const tarefas = [...paginas];
   let feitas = 0, erros = 0, parado = null;
   const trabalhador = async () => {
@@ -662,12 +823,39 @@ async function traduzirLote(paginas, obra, modelo, aoProgresso) {
       const p = tarefas.shift();
       for (let tentativa = 0; tentativa < 3; tentativa++) {
         try {
-          if (p.status === "traduzida" && p.baloes?.length) await salvarImagemTraduzida(p, obra);
-          else await traduzirESalvar(p, obra, modelo);
+          if (!refazer && p.status === "traduzida" && p.baloes?.length) await salvarImagemTraduzida(p, obra);
+          else Object.assign(p, { baloes: (await traduzirESalvar(p, obra, modelo)).baloes });
+          if (revisar) await revisarPagina(p, obra, modelo);
           break;
         } catch (e) {
           const msg = e.message || "";
-          if (/OpenAI \(401\)|quota|billing|Conecte sua conta/i.test(msg)) { parado = msg; erros++; break; }
+          if (ERRO_FATAL.test(msg)) { parado = msg; erros++; break; }
+          if (/OpenAI \(429\)|OpenAI \(5\d\d\)/.test(msg) && tentativa < 2) { await espera(15000 * (tentativa + 1)); continue; }
+          erros++; break;
+        }
+      }
+      feitas++;
+      aoProgresso?.(feitas, paginas.length, erros);
+    }
+  };
+  await Promise.all([trabalhador(), trabalhador()]);
+  return { feitas, erros, parado };
+}
+
+async function revisarLote(paginas, obra, modelo, aoProgresso) {
+  const tarefas = [...paginas];
+  let feitas = 0, erros = 0, parado = null;
+  const trabalhador = async () => {
+    while (tarefas.length && !parado) {
+      const p = tarefas.shift();
+      for (let tentativa = 0; tentativa < 3; tentativa++) {
+        try {
+          if (!p.baloes?.length) { p.status === "traduzida" || erros++; break; }
+          await revisarPagina(p, obra, modelo);
+          break;
+        } catch (e) {
+          const msg = e.message || "";
+          if (ERRO_FATAL.test(msg)) { parado = msg; erros++; break; }
           if (/OpenAI \(429\)|OpenAI \(5\d\d\)/.test(msg) && tentativa < 2) { await espera(15000 * (tentativa + 1)); continue; }
           erros++; break;
         }
@@ -686,8 +874,10 @@ function barraProgresso() {
   return el;
 }
 
-function painelTraduzirObra(obra) {
+// modo: "traduzir" (páginas ainda não prontas) ou "revisar" (páginas prontas que não foram revisadas)
+function painelTraduzirObra(obra, modo = "traduzir") {
   const modelo = seletorModelo(config.modelo);
+  const extra = h("input", { type: "checkbox" });
   const btn = h("button", { class: "btn primario" }, "Começar");
   const prog = barraProgresso();
   prog.hidden = true;
@@ -697,22 +887,31 @@ function painelTraduzirObra(obra) {
     let total = 0, feitasTotal = 0, errosTotal = 0;
     const porCap = [];
     for (const c of caps) {
-      const pgs = checar(await sb.from("paginas").select("*").eq("capitulo_id", c.id).neq("status", "salva").order("ordem"));
+      let pgs = checar(await sb.from("paginas").select("*").eq("capitulo_id", c.id).order("ordem"));
+      pgs = modo === "traduzir"
+        ? pgs.filter((p) => !PRONTAS.includes(p.status))
+        : pgs.filter((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (extra.checked && p.status === "revisada"));
       if (pgs.length) { porCap.push([c, pgs]); total += pgs.length; }
     }
+    if (!total) { aviso(modo === "traduzir" ? "Nada pendente para traduzir." : "Nada para revisar."); btn.disabled = false; return; }
     for (const [c, pgs] of porCap) {
-      const r = await traduzirLote(pgs, obra, modelo.value, (f, t, e) =>
-        prog.definir((feitasTotal + f) / total, `Cap. ${Number(c.numero)} — ${feitasTotal + f}/${total} páginas${errosTotal + e ? ` · ${errosTotal + e} erro(s)` : ""}`));
+      const prog1 = (f, t, e) => prog.definir((feitasTotal + f) / total, `Cap. ${Number(c.numero)} — ${feitasTotal + f}/${total} páginas${errosTotal + e ? ` · ${errosTotal + e} erro(s)` : ""}`);
+      const r = modo === "traduzir"
+        ? await traduzirLote(pgs, obra, modelo.value, prog1, { revisar: extra.checked })
+        : await revisarLote(pgs, obra, modelo.value, prog1);
       feitasTotal += r.feitas; errosTotal += r.erros;
       if (r.parado) { aviso(r.parado, "erro"); break; }
     }
-    aviso(errosTotal ? `Terminou com ${errosTotal} erro(s).` : "Obra traduzida!", errosTotal ? "erro" : "");
+    aviso(errosTotal ? `Terminou com ${errosTotal} erro(s).` : (modo === "traduzir" ? "Obra traduzida!" : "Revisão da obra concluída!"), errosTotal ? "erro" : "");
     telaObra(obra.id);
   };
   return h("section", { class: "cartao form" },
-    h("h2", {}, "Traduzir todos os capítulos"),
-    h("p", { class: "sub" }, "Traduz e salva todas as páginas ainda não salvas, capítulo por capítulo, em ordem. Deixe esta tela aberta até terminar."),
+    h("h2", {}, modo === "traduzir" ? "Traduzir todos os capítulos" : "Revisar a obra inteira"),
+    h("p", { class: "sub" }, modo === "traduzir"
+      ? "Traduz e salva todas as páginas ainda não salvas, capítulo por capítulo, em ordem. Deixe esta tela aberta até terminar."
+      : "A IA compara cada página original com a traduzida, corrige o que achar (texto que sobrou, tradução ruim, texto faltando) e marca com ⚠ o que precisar da sua olhada."),
     h("label", {}, "Modelo", modelo),
+    h("label", { class: "check" }, extra, modo === "traduzir" ? "revisar cada página depois de traduzir (mais lento, gasta o dobro)" : "revisar de novo as já revisadas"),
     btn, prog);
 }
 

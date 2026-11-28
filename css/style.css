@@ -148,16 +148,16 @@ details summary { cursor: pointer; color: var(--suave); margin: 8px 0; }
 .palco { position: relative; width: 100%; max-width: 820px; margin: 0 auto; line-height: 0; border-radius: 6px; overflow: hidden; box-shadow: 0 6px 30px rgba(0, 0, 0, 0.5); }
 .palco img.original { width: 100%; height: auto; display: block; }
 .camada { position: absolute; inset: 0; }
+.palco canvas.previa { width: 100%; height: auto; display: block; }
 .balao {
-  position: absolute; background: #fff; border-radius: 22%; outline: 2px dashed rgba(255, 77, 94, 0.8);
-  display: grid; place-items: center; cursor: move; touch-action: none; user-select: none; line-height: 1.12;
+  position: absolute; background: transparent; border-radius: 6px; outline: 2px dashed rgba(255, 210, 63, 0.75);
+  cursor: move; touch-action: none; user-select: none;
 }
-.balao.sem-fundo { background: transparent; }
-.balao.sfx .txt, .balao.sem-fundo .txt { -webkit-text-stroke: 0; text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff; }
-.balao.sel { outline: 3px solid var(--amarelo); z-index: 2; }
-.balao .txt { color: #111; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; width: 94%; pointer-events: none; }
-.balao .alca { position: absolute; right: -7px; bottom: -7px; width: 16px; height: 16px; background: var(--amarelo); border: 2px solid #111; border-radius: 4px; cursor: nwse-resize; }
-.balao .n { position: absolute; left: -9px; top: -9px; background: var(--destaque); color: #fff; font: 700 11px/18px Inter; width: 18px; height: 18px; border-radius: 50%; text-align: center; pointer-events: none; }
+.balao:hover { background: rgba(255, 210, 63, 0.08); }
+.balao.sel { outline: 3px solid var(--amarelo); background: rgba(255, 210, 63, 0.1); z-index: 2; }
+.balao.problema { outline: 3px solid var(--destaque); background: rgba(255, 77, 94, 0.12); }
+.balao .alca { position: absolute; right: -8px; bottom: -8px; width: 18px; height: 18px; background: var(--amarelo); border: 2px solid #111; border-radius: 4px; cursor: nwse-resize; }
+.balao .n { position: absolute; left: -10px; top: -10px; background: var(--destaque); color: #fff; font: 700 11px/20px Inter; width: 20px; height: 20px; border-radius: 50%; text-align: center; pointer-events: none; }
 .dica { color: var(--suave); font-size: 12px; text-align: center; }
 .editor-lado { position: sticky; top: 70px; display: flex; flex-direction: column; gap: 12px; max-height: calc(100vh - 90px); }
 .lista-baloes { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; min-height: 80px; }
@@ -228,3 +228,20 @@ details summary { cursor: pointer; color: var(--suave); margin: 8px 0; }
 .passo2 code { background: var(--fundo2); padding: 1px 5px; border-radius: 4px; }
 details.cartao summary { cursor: pointer; }
 details.cartao[open] summary { margin-bottom: 10px; }
+
+/* revisão e opções do balão */
+.pagina.st-revisada { border-color: var(--verde); } .pagina.st-revisada .status { color: var(--verde); }
+.pagina.st-atencao { border-color: var(--amarelo); } .pagina.st-atencao .status { color: var(--amarelo); }
+.etiqueta { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--fundo2); }
+.etiqueta.st-revisada, .etiqueta.st-salva { color: var(--verde); }
+.etiqueta.st-atencao { color: var(--amarelo); }
+.etiqueta.st-erro { color: var(--destaque); }
+.alerta { color: var(--amarelo); font-weight: 700; margin: 6px 0; }
+.revisao ul { margin: 4px 0; padding-left: 18px; font-size: 13px; color: var(--suave); }
+.revisao:empty { display: none; }
+.item-opcoes { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.item-opcoes select, .seletor-fonte select { width: auto; padding: 5px 6px; font-size: 12px; }
+.seletor-fonte { display: flex; gap: 6px; flex-wrap: wrap; }
+.seletor-fonte input { font-size: 13px; padding: 6px 8px; }
+.aviso-item { color: var(--destaque); font-weight: 600; margin: 0; }
+.aviso-item:empty { display: none; }

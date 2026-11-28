@@ -1,7 +1,9 @@
-// Desenha a tradução por cima da página (canvas) para gerar a imagem final.
+// Monta a página final: apaga o texto original (limpeza), redesenha o fundo e escreve a tradução.
+import { FONTES, familiaCss, fonteDoBalao, carregarFontesUsadas } from "./fontes.js";
+import { limparTexto, analisarTexto } from "./limpeza.js";
 
-export const FONTE = '"Comic Neue", "Comic Sans MS", system-ui, sans-serif';
-export const FONTE_SFX = '"Bangers", "Impact", system-ui, sans-serif';
+export const TIPOS_BALAO = ["fala", "grito", "pensamento", "narracao", "placa", "sfx"];
+export const MODOS_LIMPEZA = { auto: "Apagar e redesenhar o fundo", caixa: "Cobrir com caixa", nenhuma: "Não apagar" };
 
 function quebrarLinhas(ctx, texto, larguraMax) {
   const linhas = [];
@@ -9,7 +11,6 @@ function quebrarLinhas(ctx, texto, larguraMax) {
     const palavras = paragrafo.split(/\s+/).filter(Boolean);
     let atual = "";
     for (let p of palavras) {
-      // palavra maior que a caixa: quebra por letras
       while (ctx.measureText(p).width > larguraMax && p.length > 1) {
         let i = p.length - 1;
         while (i > 1 && ctx.measureText(p.slice(0, i) + "-").width > larguraMax) i--;
@@ -26,15 +27,27 @@ function quebrarLinhas(ctx, texto, larguraMax) {
   return linhas.length ? linhas : [""];
 }
 
-export function ajustarTexto(ctx, texto, w, h, familia, escala = 1, negrito = true) {
-  const max = Math.max(10, Math.min(h * 0.55, w * 0.35) * escala);
-  let tam = max, linhas = [];
-  for (; tam >= 8; tam -= Math.max(1, tam * 0.06)) {
-    ctx.font = `${negrito ? "700 " : ""}${tam}px ${familia}`;
+function fonteCanvas(nome, tam) {
+  const f = FONTES[nome] || {};
+  return `${f.estilo === "italic" ? "italic " : ""}${f.peso || "700"} ${tam}px ${familiaCss(nome)}`;
+}
+
+// Acha o maior tamanho de letra que cabe na caixa. minimo = menor tamanho aceitável.
+export function ajustarTexto(ctx, texto, w, h, nomeFonte, escala = 1, minimo = 8) {
+  const max = Math.max(minimo, Math.min(h * 0.6, w * 0.4) * escala);
+  let tam = max, linhas = [], coube = false;
+  for (; tam >= minimo; tam -= Math.max(0.5, tam * 0.05)) {
+    ctx.font = fonteCanvas(nomeFonte, tam);
     linhas = quebrarLinhas(ctx, texto, w);
-    if (linhas.length * tam * 1.12 <= h) break;
+    const largura = Math.max(...linhas.map((l) => ctx.measureText(l).width));
+    if (linhas.length * tam * 1.12 <= h && largura <= w + 0.5) { coube = true; break; }
   }
-  return { tam, linhas };
+  if (!coube) {
+    tam = minimo;
+    ctx.font = fonteCanvas(nomeFonte, tam);
+    linhas = quebrarLinhas(ctx, texto, w);
+  }
+  return { tam, linhas, coube };
 }
 
 function retanguloArredondado(ctx, x, y, w, h, r) {
@@ -47,57 +60,124 @@ function retanguloArredondado(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-export async function carregarFontes() {
-  try {
-    await Promise.all([
-      document.fonts.load(`700 24px "Comic Neue"`),
-      document.fonts.load(`24px "Bangers"`),
-    ]);
-  } catch { /* segue com a fonte reserva */ }
+// Modo de limpeza do balão (compatível com o campo antigo "fundo").
+export function modoLimpeza(b) {
+  if (b.limpeza) return b.limpeza;
+  if (b.fundo === false) return "nenhuma";
+  return "auto";
 }
 
+const px = (b, W, H, pref = "") => ({
+  x: (b[pref ? pref + "x" : "x"] / 100) * W, y: (b[pref ? pref + "y" : "y"] / 100) * H,
+  w: (b[pref ? pref + "w" : "w"] / 100) * W, h: (b[pref ? pref + "h" : "h"] / 100) * H,
+});
+export const caixaTexto = (b, W, H) => (b.tw ? px(b, W, H, "t") : px(b, W, H));
+
+export async function carregarFontes(baloes = [], fontePadrao) {
+  await carregarFontesUsadas(baloes, fontePadrao);
+}
+
+// opcoes: { maiusculas, fontePadrao, semTexto }
 export async function renderizar(img, baloes, opcoes = {}) {
-  await carregarFontes();
+  await carregarFontesUsadas(baloes, opcoes.fontePadrao);
   const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
   const c = document.createElement("canvas");
   c.width = W; c.height = H;
-  const ctx = c.getContext("2d");
+  const ctx = c.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, W, H);
+  const relatorio = [];
+
+  // 1) apaga o texto original de todos os balões
+  const infos = baloes.map((b) => {
+    const modo = modoLimpeza(b);
+    if (modo === "auto") return limparTexto(ctx, W, H, caixaTexto(b, W, H));
+    if (modo === "caixa") {
+      const { x, y, w, h } = px(b, W, H);
+      const t = caixaTexto(b, W, H);
+      const ux = Math.min(x, t.x), uy = Math.min(y, t.y);
+      const uw = Math.max(x + w, t.x + t.w) - ux, uh = Math.max(y + h, t.y + t.h) - uy;
+      const pad = Math.min(uw, uh) * 0.08;
+      ctx.fillStyle = b.cor_fundo || "#ffffff";
+      retanguloArredondado(ctx, ux - pad, uy - pad, uw + pad * 2, uh + pad * 2, Math.min(uw, uh) * 0.25);
+      ctx.fill();
+      return { fundo: [255, 255, 255], parcela: 1, caixa: true };
+    }
+    return null;
+  });
+
+  // 2) escreve as traduções
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-
-  for (const b of baloes) {
+  const minimo = Math.max(9, W * 0.0125);
+  baloes.forEach((b, i) => {
     const texto = opcoes.maiusculas ? String(b.traducao || "").toUpperCase() : String(b.traducao || "");
-    if (!texto.trim()) continue;
-    const x = (b.x / 100) * W, y = (b.y / 100) * H, w = (b.w / 100) * W, h = (b.h / 100) * H;
-    const sfx = b.tipo === "sfx";
-    const cobrir = b.fundo ?? !sfx;
-
-    if (cobrir) {
-      const pad = Math.min(w, h) * 0.06;
-      ctx.fillStyle = b.cor_fundo || "#ffffff";
-      retanguloArredondado(ctx, x - pad, y - pad, w + pad * 2, h + pad * 2, Math.min(w, h) * 0.25);
-      ctx.fill();
-    }
-
-    const familia = sfx ? FONTE_SFX : FONTE;
-    const { tam, linhas } = ajustarTexto(ctx, texto, w * 0.94, h * 0.94, familia, b.escala || 1, !sfx);
-    ctx.font = `${sfx ? "" : "700 "}${tam}px ${familia}`;
+    const info = infos[i];
+    const item = { indice: i, restos: info?.restos || 0, coube: true, tamanho: 0, vazio: !texto.trim() };
+    relatorio.push(item);
+    if (!texto.trim() || opcoes.semTexto) return;
+    const { x, y, w, h } = px(b, W, H);
+    const nome = fonteDoBalao(b, opcoes.fontePadrao);
+    const destaque = b.tipo === "sfx" || b.tipo === "grito";
+    const margem = destaque ? 0.98 : 0.9;
+    const { tam, linhas, coube } = ajustarTexto(ctx, texto, w * margem, h * margem, nome, b.escala || 1, minimo);
+    item.coube = coube; item.tamanho = Math.round(tam);
+    ctx.font = fonteCanvas(nome, tam);
+    // cor automática: texto claro em fundo escuro
+    const fundo = info?.fundo || [255, 255, 255];
+    const lum = 0.299 * fundo[0] + 0.587 * fundo[1] + 0.114 * fundo[2];
+    const corTexto = b.cor_texto || (lum < 110 ? "#ffffff" : "#111111");
+    const corContorno = lum < 110 ? "#000000" : "#ffffff";
     const alturaLinha = tam * 1.12;
     const inicio = y + h / 2 - ((linhas.length - 1) * alturaLinha) / 2;
-    linhas.forEach((linha, i) => {
-      const ly = inicio + i * alturaLinha;
-      if (sfx || !cobrir) {
+    const contorno = destaque || modoLimpeza(b) === "nenhuma" || (info && info.parcela < 0.5);
+    linhas.forEach((linha, k) => {
+      const ly = inicio + k * alturaLinha;
+      if (contorno) {
         ctx.lineJoin = "round";
-        ctx.lineWidth = Math.max(2, tam * 0.18);
-        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = Math.max(2, tam * (destaque ? 0.22 : 0.16));
+        ctx.strokeStyle = corContorno;
         ctx.strokeText(linha, x + w / 2, ly);
       }
-      ctx.fillStyle = b.cor_texto || "#111111";
+      ctx.fillStyle = corTexto;
       ctx.fillText(linha, x + w / 2, ly);
     });
-  }
+  });
+  c.relatorio = relatorio;
   return c;
+}
+
+// Depois da IA: ajusta cada balão às letras de verdade da imagem.
+// - caixa do texto original (tx..) = onde as letras realmente estão
+// - caixa da tradução (x..) = área do balão indicada pela IA, garantindo que cubra o texto original
+export function refinarBaloes(img, baloes) {
+  const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, W, H);
+  return baloes.map((b0) => {
+    const b = { ...b0 };
+    if (modoLimpeza(b) === "nenhuma") return b;
+    const a = analisarTexto(ctx, W, H, caixaTexto(b, W, H));
+    if (!a?.uniao) return b;
+    const u = a.uniao;
+    const pct = (v, T) => Math.round((v / T) * 10000) / 100;
+    b.tx = pct(u.x, W); b.ty = pct(u.y, H); b.tw = pct(u.w, W); b.th = pct(u.h, H);
+    // área da tradução: no mínimo o texto original com uma folga
+    const L = px(b, W, H);
+    const fx = u.w * 0.08, fy = u.h * 0.12;
+    const nx = Math.min(L.x, u.x - fx), ny = Math.min(L.y, u.y - fy);
+    const nw = Math.max(L.x + L.w, u.x + u.w + fx) - nx, nh = Math.max(L.y + L.h, u.y + u.h + fy) - ny;
+    // não deixa a área explodir se a IA errou feio
+    if (nw < u.w * 2.6 && nh < u.h * 3) {
+      b.x = pct(Math.max(0, nx), W); b.y = pct(Math.max(0, ny), H);
+      b.w = pct(Math.min(W - Math.max(0, nx), nw), W); b.h = pct(Math.min(H - Math.max(0, ny), nh), H);
+    } else {
+      b.x = pct(Math.max(0, u.x - fx), W); b.y = pct(Math.max(0, u.y - fy), H);
+      b.w = pct(u.w + fx * 2, W); b.h = pct(u.h + fy * 2, H);
+    }
+    return b;
+  });
 }
 
 export function canvasParaBlob(canvas, tipo = "image/jpeg", qualidade = 0.93) {
