@@ -228,9 +228,10 @@ ${o.glossario ? `\nGlossário obrigatório (use exatamente estes termos):\n${o.g
 Posições (MUITO IMPORTANTE, em PORCENTAGEM da largura e da altura da imagem, de 0 a 100, formato [x, y, largura, altura] com x,y no canto superior esquerdo):
 - "texto": a menor caixa que contém TODAS as letras originais desse balão, incluindo pontuação, reticências e aspas. Na dúvida, um pouco maior.
 - "area": o espaço livre DENTRO do balão/caixa onde a tradução pode ser escrita (o interior branco do balão ou da caixa de narração, sem a borda). Para onomatopeias e texto solto sobre o desenho, use a mesma caixa do texto.
+- "rotacao": se o texto original estiver INCLINADO (efeito sonoro em diagonal, placa torta, texto acompanhando um objeto), o ângulo em graus, de -90 a 90, positivo = sentido horário (a linha desce para a direita). Texto reto = 0. As caixas continuam retas (sem girar) em volta do texto.
 
 Responda APENAS com JSON neste formato, sem nenhum texto antes ou depois:
-{"baloes":[{"texto":[30.5,12.2,22,6],"area":[27,10,29,11],"tipo":"fala","original":"texto original","traducao":"texto traduzido"}]}
+{"baloes":[{"texto":[30.5,12.2,22,6],"area":[27,10,29,11],"rotacao":0,"tipo":"fala","original":"texto original","traducao":"texto traduzido"}]}
 tipo pode ser: fala, grito, pensamento, narracao, placa, sfx. Ordene na ordem de leitura. Se não houver texto, responda {"baloes":[]}.`;
 }
 
@@ -282,8 +283,10 @@ function normalizarBalao(b: any) {
   };
   const [tx, ty, tw, th] = fx(t), [x, y, w, h] = fx(a);
   const tipos = ["fala", "grito", "pensamento", "narracao", "placa", "sfx"];
+  const giro = Number.isFinite(Number(b.rotacao)) ? Math.round(limitar(b.rotacao, -90, 90) * 2) / 2 : 0;
   return {
     x, y, w, h, tx, ty, tw, th,
+    ...(Math.abs(giro) >= 3 ? { rotacao: giro } : {}),
     tipo: tipos.includes(String(b.tipo)) ? String(b.tipo) : "fala",
     original: String(b.original || ""),
     traducao: String(b.traducao || ""),
@@ -291,7 +294,7 @@ function normalizarBalao(b: any) {
 }
 
 // Tira o que não precisa de tradução: vazio, igual ao original e (se a obra não quer) efeitos sonoros.
-const semSinais = (t: string) => t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\p{L}\p{N}]+/gu, "");
+const semSinais = (t: string) => t.toLowerCase().normalize("NFD").replace(/\p{M}+/gu, "").replace(/[^\p{L}\p{N}]+/gu, "");
 function precisaTraduzir(b: any, e: Escopo) {
   if (!b.traducao.trim()) return false;
   if (!e.sfx && b.tipo === "sfx") return false;

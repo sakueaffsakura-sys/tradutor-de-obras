@@ -298,7 +298,7 @@ function encherLinhas(ctx, palavras, larguras) {
  * Texto no formato do balão. `fonte(t)` devolve a string de fonte do canvas para o tamanho t.
  * Devolve { tam, linhas:[{texto, x, y}] } ou null.
  */
-export function encaixarNaForma(ctx, texto, forma, fonte, escala = 1, minimo = 9) {
+export function encaixarNaForma(ctx, texto, forma, fonte, escala = 1, minimo = 9, entrelinha = 1.12) {
   const paragrafos = String(texto).split(/\n/).map((p) => p.split(/\s+/).filter(Boolean));
   const palavras = paragrafos.flat();
   if (!palavras.length) return null;
@@ -308,8 +308,9 @@ export function encaixarNaForma(ctx, texto, forma, fonte, escala = 1, minimo = 9
   if (!meio) return null;
   const max = Math.max(minimo, Math.min(alturaUtil * 0.42, (meio.r - meio.l) * 0.3) * escala);
   for (let tam = max; tam >= minimo; tam -= Math.max(0.5, tam * 0.05)) {
-    ctx.font = fonte(tam);
-    const al = tam * 1.12;
+    const f = fonte(tam);
+    if (typeof f === "string") ctx.font = f;
+    const al = tam * entrelinha;
     const maxLinhas = Math.floor(alturaUtil / al);
     for (let nl = 1; nl <= maxLinhas; nl++) {
       const topo = forma.centroY - (nl * al) / 2;
@@ -341,7 +342,7 @@ export function encaixarNaForma(ctx, texto, forma, fonte, escala = 1, minimo = 9
       for (let k = 0; k < usado; k++) {
         const t = forma.trecho(topo2 + k * al + al * 0.1, topo2 + (k + 1) * al - al * 0.1) || faixas[k];
         if (ctx.measureText(linhas[k]).width > t.r - t.l + 0.5) { saida.length = 0; break; }
-        saida.push({ texto: linhas[k], x: (t.l + t.r) / 2, y: topo2 + k * al + al / 2 });
+        saida.push({ texto: linhas[k], x: (t.l + t.r) / 2, y: topo2 + k * al + al / 2, l: t.l, r: t.r });
       }
       if (saida.length === usado) return { tam, linhas: saida };
     }

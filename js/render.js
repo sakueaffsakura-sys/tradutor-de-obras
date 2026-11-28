@@ -2,6 +2,7 @@
 import { FONTES, familiaCss, fonteDoBalao, carregarFontesUsadas } from "./fontes.js";
 import { limparTexto, analisarTexto } from "./limpeza.js";
 import { analisarBalao, limparBalao, encaixarNaForma } from "./balao.js";
+import { aplicarFonte, desenharLinhas, estilo, estimarRotacao, caixaEndireitada } from "./texto.js";
 
 export const TIPOS_BALAO = ["fala", "grito", "pensamento", "narracao", "placa", "sfx"];
 export const MODOS_LIMPEZA = { auto: "Apagar e redesenhar o fundo", ia: "Redesenhar com a IA de imagem", caixa: "Cobrir com caixa", nenhuma: "Não apagar" };
@@ -30,29 +31,29 @@ function quebrarLinhas(ctx, texto, larguraMax, quebrar = true) {
   return linhas.length ? linhas : [""];
 }
 
-function fonteCanvas(nome, tam) {
-  const f = FONTES[nome] || {};
-  return `${f.estilo === "italic" ? "italic " : ""}${f.peso || "700"} ${tam}px ${familiaCss(nome)}`;
-}
 
 // Acha o maior tamanho de letra que cabe na caixa. minimo = menor tamanho aceitável.
 // Primeiro tenta sem cortar palavras; só corta palavra se não houver outro jeito.
-export function ajustarTexto(ctx, texto, w, h, nomeFonte, escala = 1, minimo = 8) {
-  const max = Math.max(minimo, Math.min(h * 0.6, w * 0.4) * escala);
+// b (opcional) = balão, para negrito/itálico/espaçamento/entrelinha escolhidos.
+export function ajustarTexto(ctx, texto, w, h, nomeFonte, escala = 1, minimo = 8, b = {}) {
+  const ent = Number(b.entrelinha) || 1.12;
+  // efeito sonoro pode ocupar quase toda a altura (letras grandes); fala fica mais contida
+  const fh = b.tipo === "sfx" ? 0.88 : 0.6, fw = b.tipo === "sfx" ? 0.6 : 0.4;
+  const max = Math.max(minimo, Math.min(h * fh, w * fw) * escala);
   let tam = max, linhas = [], coube = false;
   for (const quebrar of [false, true]) {
     for (tam = max; tam >= minimo; tam -= Math.max(0.5, tam * 0.05)) {
-      ctx.font = fonteCanvas(nomeFonte, tam);
+      aplicarFonte(ctx, nomeFonte, tam, b);
       linhas = quebrarLinhas(ctx, texto, w, quebrar);
       if (!linhas) continue;
       const largura = Math.max(...linhas.map((l) => ctx.measureText(l).width));
-      if (linhas.length * tam * 1.12 <= h && largura <= w + 0.5) { coube = true; break; }
+      if (((linhas.length - 1) * ent + 1.12) * tam <= h && largura <= w + 0.5) { coube = true; break; }
     }
     if (coube) break;
   }
   if (!coube) {
     tam = minimo;
-    ctx.font = fonteCanvas(nomeFonte, tam);
+    aplicarFonte(ctx, nomeFonte, tam, b);
     linhas = quebrarLinhas(ctx, texto, w);
   }
   return { tam, linhas, coube };
@@ -154,51 +155,52 @@ export async function renderizar(img, baloes, opcoes = {}) {
     const destaque = b.tipo === "sfx" || b.tipo === "grito";
     const margem = destaque ? 0.98 : 0.9;
     const geo = geos[i];
+    const est = estilo(b);
+    // texto girado, inclinado ou em curva: usa a caixa do balão como está (o bloco gira em volta do centro dela)
+    const transformado = !!(est.rotacao || est.inclinacao || est.curva);
     // balão fechado: o texto segue o formato do balão (não passa da borda nem dos espinhos)
     let forma = null;
-    if (geo?.liso && geo.fechado && geo.forma && !b.livre) {
-      forma = encaixarNaForma(ctx, texto, geo.forma, (t) => fonteCanvas(nome, t), b.escala || 1, minimo);
+    if (geo?.liso && geo.fechado && geo.forma && !b.livre && !transformado) {
+      forma = encaixarNaForma(ctx, texto, geo.forma, (t) => aplicarFonte(ctx, nome, t, b), b.escala || 1, minimo, est.entrelinha);
     }
     let tam, linhas, coube;
     if (forma) {
       ({ tam } = forma); coube = true;
       linhas = forma.linhas;
     } else {
-      if (geo?.liso && geo.fechado && !b.livre) {
+      if (transformado) {
+        /* caixa do balão sem ajustes */
+      } else if (geo?.liso && geo.fechado && !b.livre) {
         // não coube no formato: usa o retângulo de dentro do balão, nunca fora dele
         const ci = geo.caixaInterior, f = geo.forma?.folga || 4;
         x = ci.x + f; y = ci.y + f; w = Math.max(8, ci.w - 2 * f); h = Math.max(8, ci.h - 2 * f);
       } else {
         // caixa estreita demais (IA errou): alarga até caber a palavra mais longa num tamanho legível
-        ctx.font = fonteCanvas(nome, minimo * 1.5);
+        aplicarFonte(ctx, nome, minimo * 1.5, b);
         const maior = Math.max(...texto.split(/\s+/).map((p) => ctx.measureText(p).width));
         if (w * margem < maior) { const nw = Math.min(W, maior / margem + 4); x = Math.max(0, Math.min(W - nw, x + w / 2 - nw / 2)); w = nw; }
         if (h * margem < minimo * 1.5 * 1.2) { const nh = Math.min(H, (minimo * 1.5 * 1.2) / margem + 2); y = Math.max(0, Math.min(H - nh, y + h / 2 - nh / 2)); h = nh; }
       }
-      const aj = ajustarTexto(ctx, texto, w * margem, h * margem, nome, b.escala || 1, minimo);
+      const aj = ajustarTexto(ctx, texto, w * margem, h * margem, nome, b.escala || 1, minimo, b);
       tam = aj.tam; coube = aj.coube;
-      const al = aj.tam * 1.12;
+      const al = aj.tam * est.entrelinha;
       const inicio = y + h / 2 - ((aj.linhas.length - 1) * al) / 2;
-      linhas = aj.linhas.map((t, k) => ({ texto: t, x: x + w / 2, y: inicio + k * al }));
+      const l0 = x + (w * (1 - margem)) / 2, r0 = l0 + w * margem;
+      linhas = aj.linhas.map((t, k) => ({ texto: t, x: x + w / 2, y: inicio + k * al, l: l0, r: r0 }));
     }
     item.coube = coube; item.tamanho = Math.round(tam);
-    ctx.font = fonteCanvas(nome, tam);
+    aplicarFonte(ctx, nome, tam, b);
     // cor automática: texto claro em fundo escuro
     const fundo = info?.fundo || [255, 255, 255];
     const lum = 0.299 * fundo[0] + 0.587 * fundo[1] + 0.114 * fundo[2];
     const corTexto = b.cor_texto || (lum < 110 ? "#ffffff" : "#111111");
     const corContorno = lum < 110 ? "#000000" : "#ffffff";
     const contorno = destaque || modoLimpeza(b) === "nenhuma" || (info && (info.parcela < 0.5 || info.repintado));
-    linhas.forEach((l) => {
-      if (contorno) {
-        ctx.lineJoin = "round";
-        ctx.lineWidth = Math.max(2, tam * (destaque ? 0.22 : 0.16));
-        ctx.strokeStyle = corContorno;
-        ctx.strokeText(l.texto, l.x, l.y);
-      }
-      ctx.fillStyle = corTexto;
-      ctx.fillText(l.texto, l.x, l.y);
-    });
+    // centro do giro: meio do bloco de texto
+    const ys = linhas.map((l) => l.y);
+    const centro = transformado ? { x: x + w / 2, y: y + h / 2 } : { x: x + w / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
+    desenharLinhas(ctx, linhas, b, { tam, centro, corTexto, corContorno, contornoAuto: contorno, destaque });
+    ctx.letterSpacing = "0px";
   });
   c.relatorio = relatorio;
   return c;
@@ -239,7 +241,29 @@ export function refinarBaloes(img, baloes) {
   c.width = W; c.height = H;
   const ctx = c.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, W, H);
-  return baloes.map((b0) => {
+  return baloes.map((b0) => ajustarGiro(ctx, W, H, refinarUm(ctx, W, H, b0)));
+}
+
+// Texto inclinado: usa o ângulo da IA ou mede nas letras (efeitos sonoros, placas e texto sobre o desenho)
+// e troca a caixa reta pela caixa do texto "endireitado", que depois é girada.
+function ajustarGiro(ctx, W, H, b) {
+  if (b.giro_ajustado || modoLimpeza(b) === "nenhuma" || b.livre) return b;
+  let ang = Number(b.rotacao) || 0;
+  if (!ang && (b.tipo === "sfx" || b.tipo === "placa" || b.fundo_detectado === "arte")) {
+    const r = estimarRotacao(ctx, W, H, caixaTexto(b, W, H));
+    if (r && Math.abs(r.angulo) >= 6 && r.confianca >= 1.35) ang = r.angulo;
+  }
+  if (Math.abs(ang) < 3) { if (b.rotacao) b.rotacao = 0; return b; }
+  const pct = (v, T) => Math.round((v / T) * 10000) / 100;
+  const nova = caixaEndireitada(px(b, W, H), ang);
+  b.x = pct(nova.x, W); b.y = pct(nova.y, H); b.w = pct(nova.w, W); b.h = pct(nova.h, H);
+  b.rotacao = ang;
+  b.giro_ajustado = true;
+  return b;
+}
+
+function refinarUm(ctx, W, H, b0) {
+  {
     const b = { ...b0 };
     if (modoLimpeza(b) === "nenhuma") return b;
     const pct = (v, T) => Math.round((v / T) * 10000) / 100;
@@ -275,7 +299,7 @@ export function refinarBaloes(img, baloes) {
       b.w = pct(u.w + fx * 2, W); b.h = pct(u.h + fy * 2, H);
     }
     return b;
-  });
+  }
 }
 
 export function canvasParaBlob(canvas, tipo = "image/jpeg", qualidade = 0.93) {

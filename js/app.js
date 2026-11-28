@@ -2,6 +2,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { SUPABASE_URL, SUPABASE_KEY, BUCKET } from "./config.js";
 import { renderizar, canvasParaBlob, refinarBaloes, modoLimpeza, fundosDosBaloes, TIPOS_BALAO, MODOS_LIMPEZA } from "./render.js";
 import { chaveRepintura, prepararRepintura, montarRemendo } from "./repintura.js";
+import { ALINHAMENTOS, CONTORNOS, CAMPOS_ESTILO, estimarRotacao } from "./texto.js";
 import { opcoesFontes, fonteDoBalao, carregarFonte } from "./fontes.js";
 import { analisarArquivos, prepararImagem, obraDoHtml, normalizarObraComix, decodificar, bookmarklet } from "./importar.js";
 import "./comix-core.js"; // Zip e salvarArquivo (globalThis.TDOCore)
@@ -780,7 +781,45 @@ async function telaPagina(id) {
   const btnSalvar = h("button", { class: "btn sucesso" }, "💾 Salvar");
   const etiqueta = h("span", { class: `etiqueta st-${pagina.status}` }, STATUS[pagina.status] || pagina.status);
 
-  function marcar() { alterado = true; btnSalvar.classList.add("pulsar"); }
+  // ----- desfazer / refazer -----
+  const pilhaDesfazer = [], pilhaRefazer = [];
+  let estavel = JSON.stringify(baloes), ultimaMudanca = 0, tFixar = null;
+  function marcar() {
+    alterado = true; btnSalvar.classList.add("pulsar");
+    const agora = Date.now();
+    if (agora - ultimaMudanca > 600) { pilhaDesfazer.push(estavel); if (pilhaDesfazer.length > 80) pilhaDesfazer.shift(); pilhaRefazer.length = 0; }
+    ultimaMudanca = agora;
+    clearTimeout(tFixar);
+    tFixar = setTimeout(() => { estavel = JSON.stringify(baloes); atualizarHistorico(); }, 550);
+    atualizarHistorico();
+  }
+  function voltarPara(estado) {
+    baloes = JSON.parse(estado);
+    estavel = estado; ultimaMudanca = 0;
+    if (selecionado != null && selecionado >= baloes.length) selecionado = null;
+    alterado = true; btnSalvar.classList.add("pulsar");
+    desenharCamada(); desenharLista(); agendar(0); atualizarHistorico();
+  }
+  function desfazer() {
+    clearTimeout(tFixar);
+    const atual = JSON.stringify(baloes);
+    let alvo = pilhaDesfazer.pop();
+    while (alvo === atual && pilhaDesfazer.length) alvo = pilhaDesfazer.pop();
+    if (alvo == null || alvo === atual) return aviso("Nada para desfazer.");
+    pilhaRefazer.push(atual); voltarPara(alvo);
+  }
+  function refazer() {
+    clearTimeout(tFixar);
+    const alvo = pilhaRefazer.pop();
+    if (alvo == null) return aviso("Nada para refazer.");
+    pilhaDesfazer.push(JSON.stringify(baloes)); voltarPara(alvo);
+  }
+  const btnDesfazer = h("button", { class: "btn", title: "Desfazer (Ctrl+Z)", onclick: () => desfazer() }, "↶");
+  const btnRefazer = h("button", { class: "btn", title: "Refazer (Ctrl+Y)", onclick: () => refazer() }, "↷");
+  function atualizarHistorico() {
+    btnDesfazer.disabled = !pilhaDesfazer.length && JSON.stringify(baloes) === estavel;
+    btnRefazer.disabled = !pilhaRefazer.length;
+  }
 
   // ----- prévia (o mesmo desenho que vai para a imagem final) -----
   let pedido = 0, timer = null;
@@ -814,10 +853,9 @@ async function telaPagina(id) {
   // ----- caixas arrastáveis -----
   function desenharCamada() {
     camada.replaceChildren(...baloes.map((b, i) => {
-      const div = h("div", {
-        class: `balao ${selecionado === i ? "sel" : ""}`,
-        style: `left:${b.x}%;top:${b.y}%;width:${b.w}%;height:${b.h}%`,
-      }, h("span", { class: "alca" }), h("span", { class: "n" }, i + 1));
+      const div = h("div", { class: `balao ${selecionado === i ? "sel" : ""}` },
+        h("span", { class: "alca" }), h("span", { class: "giro", title: "Arraste para girar o texto" }), h("span", { class: "n" }, i + 1));
+      posicionar(div, b);
       arrastar(div, b, i);
       return div;
     }));
@@ -825,19 +863,38 @@ async function telaPagina(id) {
     marcarProblemas();
   }
 
+  function posicionar(div, b) {
+    Object.assign(div.style, { left: b.x + "%", top: b.y + "%", width: b.w + "%", height: b.h + "%", transform: b.rotacao ? `rotate(${b.rotacao}deg)` : "" });
+  }
+  // giro com "ímã" em 0°, ±45°, ±90° e 180°
+  const ima = (g) => { for (const a of [0, 45, -45, 90, -90, 180, -180]) if (Math.abs(g - a) < 4) return a === -180 ? 180 : a; return Math.round(g); };
+
   function arrastar(div, b, i) {
     div.addEventListener("pointerdown", (ev) => {
       ev.preventDefault();
       selecionar(i);
       const redim = ev.target.classList.contains("alca");
+      const girar = ev.target.classList.contains("giro");
       const rect = camada.getBoundingClientRect();
       const x0 = ev.clientX, y0 = ev.clientY, b0 = { ...b };
       div.setPointerCapture(ev.pointerId);
       const mover = (e) => {
         const dx = ((e.clientX - x0) / rect.width) * 100, dy = ((e.clientY - y0) / rect.height) * 100;
-        if (redim) { b.w = Math.max(2, Math.min(100 - b.x, b0.w + dx)); b.h = Math.max(1, Math.min(100 - b.y, b0.h + dy)); }
-        else { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = Math.max(0, Math.min(100 - b.h, b0.y + dy)); }
-        Object.assign(div.style, { left: b.x + "%", top: b.y + "%", width: b.w + "%", height: b.h + "%" });
+        if (girar) {
+          const cx = rect.left + ((b.x + b.w / 2) / 100) * rect.width, cy = rect.top + ((b.y + b.h / 2) / 100) * rect.height;
+          b.rotacao = ima((Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI + 90);
+          b.giro_ajustado = true;
+          const campo = lista.querySelector(`.item:nth-child(${i + 1}) .campo-giro`);
+          if (campo) campo.valor(b.rotacao);
+        } else if (redim) {
+          // no texto girado, o puxador segue o giro da caixa
+          const t = ((b.rotacao || 0) * Math.PI) / 180;
+          const pxW = ((e.clientX - x0) * Math.cos(t) + (e.clientY - y0) * Math.sin(t)) / rect.width * 100;
+          const pxH = (-(e.clientX - x0) * Math.sin(t) + (e.clientY - y0) * Math.cos(t)) / rect.height * 100;
+          b.w = Math.max(2, Math.min(100 - b.x, b0.w + (b.rotacao ? pxW : dx)));
+          b.h = Math.max(1, Math.min(100 - b.y, b0.h + (b.rotacao ? pxH : dy)));
+        } else { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = Math.max(0, Math.min(100 - b.h, b0.y + dy)); }
+        posicionar(div, b);
         b.livre = true; // posição escolhida por você: o texto fica nesta caixa, sem seguir o formato do balão
         marcar(); agendar(250);
       };
@@ -852,6 +909,148 @@ async function telaPagina(id) {
     camada.querySelectorAll(".balao").forEach((d, j) => d.classList.toggle("sel", j === i));
     lista.querySelectorAll(".item").forEach((d, j) => d.classList.toggle("sel", j === i));
   }
+
+  // ----- estilo do texto (por balão) -----
+  const abertos = new Set();
+  let ctxOriginal = null;
+  function resumoEstilo(b) {
+    const p = [];
+    if (b.rotacao) p.push(`${b.rotacao}°`);
+    if (b.curva) p.push("curva");
+    if (b.inclinacao) p.push("inclinado");
+    if (b.negrito) p.push("negrito");
+    if (b.italico) p.push("itálico");
+    if (b.alinhamento && b.alinhamento !== "centro") p.push(ALINHAMENTOS[b.alinhamento].toLowerCase());
+    if (b.sombra) p.push("sombra");
+    return p.length ? h("small", { class: "resumo" }, ` · ${p.join(", ")}`) : "";
+  }
+  const mudou = (i, redesenharCaixa = false) => {
+    marcar(); agendar();
+    if (redesenharCaixa) { const d = camada.children[i]; if (d) posicionar(d, baloes[i]); }
+    const it = lista.children[i]?.querySelector("summary");
+    if (it) it.replaceChildren("🎨 Estilo do texto", resumoEstilo(baloes[i]));
+  };
+  // controle deslizante + número, com valor padrão
+  function deslizante(b, i, campo, rotulo, min, max, passo, padrao, unidade = "", caixa = false) {
+    const r = h("input", { type: "range", min, max, step: passo, value: b[campo] ?? padrao });
+    const n = h("input", { type: "number", min, max, step: passo, value: b[campo] ?? padrao, class: "num" });
+    const aplicar = (v) => {
+      v = Math.max(min, Math.min(max, Number(v)));
+      if (!Number.isFinite(v)) return;
+      b[campo] = v === padrao ? null : v; r.value = v; n.value = v;
+      if (campo === "rotacao") b.giro_ajustado = true;
+      mudou(i, caixa);
+    };
+    r.oninput = () => aplicar(r.value); n.onchange = () => aplicar(n.value);
+    const zerar = h("button", { class: "link", type: "button", title: "Voltar ao padrão" }, "↺");
+    zerar.onclick = () => aplicar(padrao);
+    const lin = h("div", { class: `campo-estilo campo-${campo === "rotacao" ? "giro" : campo}` }, h("span", {}, rotulo), r, n, unidade ? h("small", {}, unidade) : "", zerar);
+    lin.valor = (v) => { r.value = v; n.value = v; };
+    return lin;
+  }
+  function painelEstilo(b, i) {
+    // alinhamento
+    const alin = h("div", { class: "grupo-botoes" }, Object.entries(ALINHAMENTOS).map(([v, t]) => {
+      const bt = h("button", { type: "button", class: `btn mini ${(b.alinhamento || "centro") === v ? "ativo" : ""}`, title: t }, { centro: "≡ centro", esquerda: "⇤ esq.", direita: "dir. ⇥" }[v]);
+      bt.onclick = () => { b.alinhamento = v === "centro" ? null : v; alin.querySelectorAll("button").forEach((x) => x.classList.toggle("ativo", x === bt)); mudou(i); };
+      return bt;
+    }));
+    const alternar = (campo, rot) => {
+      const bt = h("button", { type: "button", class: `btn mini ${b[campo] ? "ativo" : ""}` }, rot);
+      bt.onclick = () => { b[campo] = b[campo] ? null : true; bt.classList.toggle("ativo", !!b[campo]); mudou(i); };
+      return bt;
+    };
+    const giro = deslizante(b, i, "rotacao", "Girar", -180, 180, 1, 0, "°", true);
+    const passos = h("div", { class: "grupo-botoes" },
+      ...[-15, -5, 5, 15].map((d) => h("button", { type: "button", class: "btn mini", onclick: () => { const v = Math.max(-180, Math.min(180, (b.rotacao || 0) + d)); b.rotacao = v || null; b.giro_ajustado = true; giro.valor(v); mudou(i, true); } }, `${d > 0 ? "+" : ""}${d}°`)),
+      h("button", { type: "button", class: "btn mini", title: "Mede a inclinação do texto original", onclick: () => {
+        if (!b.original) return aviso("Esse balão não tem texto original para medir.");
+        if (!ctxOriginal) {
+          const c = document.createElement("canvas"); c.width = imgOriginal.naturalWidth; c.height = imgOriginal.naturalHeight;
+          ctxOriginal = c.getContext("2d", { willReadFrequently: true }); ctxOriginal.drawImage(imgOriginal, 0, 0);
+        }
+        const W = imgOriginal.naturalWidth, H = imgOriginal.naturalHeight;
+        const r = estimarRotacao(ctxOriginal, W, H, { x: ((b.tx ?? b.x) / 100) * W, y: ((b.ty ?? b.y) / 100) * H, w: ((b.tw || b.w) / 100) * W, h: ((b.th || b.h) / 100) * H });
+        if (!r) return aviso("Não consegui medir a inclinação desse texto.");
+        const v = Math.abs(r.angulo) < 2 ? 0 : r.angulo;
+        b.rotacao = v || null; b.giro_ajustado = true; giro.valor(v); mudou(i, true);
+        aviso(v ? `Texto original inclinado ${v}°.` : "O texto original está reto.");
+      } }, "📐 medir"));
+    // cores
+    const corAuto = h("input", { type: "checkbox", checked: !b.cor_texto });
+    const cor = h("input", { type: "color", value: b.cor_texto || "#111111", disabled: !b.cor_texto });
+    corAuto.onchange = () => { cor.disabled = corAuto.checked; b.cor_texto = corAuto.checked ? null : cor.value; mudou(i); };
+    cor.oninput = () => { b.cor_texto = cor.value; mudou(i); };
+    const contorno = h("select", {}, Object.entries(CONTORNOS).map(([v, t]) => h("option", { value: v, selected: (b.contorno || "auto") === v }, t)));
+    contorno.onchange = () => { b.contorno = contorno.value === "auto" ? null : contorno.value; mudou(i); };
+    const corC = h("input", { type: "color", value: b.cor_contorno || "#ffffff", title: "Cor do contorno" });
+    const corCAuto = h("input", { type: "checkbox", checked: !b.cor_contorno });
+    corCAuto.onchange = () => { corC.disabled = corCAuto.checked; b.cor_contorno = corCAuto.checked ? null : corC.value; mudou(i); };
+    corC.disabled = !b.cor_contorno;
+    corC.oninput = () => { b.cor_contorno = corC.value; mudou(i); };
+    const sombra = alternar("sombra", "sombra");
+    // copiar estilo
+    const copiar = h("button", { type: "button", class: "link" }, `copiar estilo para os outros "${b.tipo || "fala"}"`);
+    copiar.onclick = () => {
+      const alvo = baloes.filter((x, j) => j !== i && (x.tipo || "fala") === (b.tipo || "fala"));
+      if (!alvo.length) return aviso("Não há outros balões desse tipo nesta página.");
+      for (const x of alvo) for (const k of CAMPOS_ESTILO) if (k !== "rotacao" && k !== "escala") x[k] = b[k] ?? null;
+      marcar(); desenharLista(); agendar(0);
+      aviso(`Estilo copiado para ${alvo.length} balão(ões).`);
+    };
+    const limpar = h("button", { type: "button", class: "link perigo" }, "limpar estilo");
+    limpar.onclick = () => {
+      for (const k of CAMPOS_ESTILO) if (k !== "fonte" && k !== "escala") delete b[k];
+      marcar(); desenharCamada(); desenharLista(); agendar(0);
+    };
+    return [
+      h("div", { class: "linha-estilo" }, alin, h("div", { class: "grupo-botoes" }, alternar("negrito", "B"), alternar("italico", "I"), sombra)),
+      giro, passos,
+      deslizante(b, i, "inclinacao", "Inclinar", -30, 30, 1, 0, "°"),
+      deslizante(b, i, "curva", "Curva", -100, 100, 5, 0),
+      deslizante(b, i, "entrelinha", "Entrelinha", 0.8, 2.2, 0.05, 1.12),
+      deslizante(b, i, "espacamento", "Espaço letras", -0.1, 0.5, 0.01, 0),
+      h("div", { class: "linha-estilo" }, h("label", { class: "check" }, corAuto, "cor automática"), cor),
+      h("div", { class: "linha-estilo" }, contorno, h("label", { class: "check" }, corCAuto, "auto"), corC),
+      deslizante(b, i, "espessura", "Grossura", 0, 3, 0.1, 1),
+      h("div", { class: "linha-estilo" }, copiar, limpar),
+    ];
+  }
+
+  function removerBalao(i) {
+    descartarRemendo(baloes[i]);
+    baloes.splice(i, 1); selecionado = null; marcar(); desenharCamada(); desenharLista(); agendar(0);
+  }
+  function duplicarBalao(i) {
+    const c = JSON.parse(JSON.stringify(baloes[i]));
+    delete c.repintura;
+    Object.assign(c, { x: Math.min(100 - c.w, c.x + 2), y: Math.min(100 - c.h, c.y + 2), limpeza: "nenhuma", original: "", livre: true });
+    baloes.splice(i + 1, 0, c);
+    selecionado = i + 1; marcar(); desenharCamada(); desenharLista(); agendar(0);
+  }
+
+  // atalhos: Ctrl+Z / Ctrl+Y, Delete, setas movem (Shift = mais), [ ] giram
+  const teclas = (ev) => {
+    if (!document.body.contains(palco)) return document.removeEventListener("keydown", teclas);
+    const emCampo = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "");
+    const mod = ev.ctrlKey || ev.metaKey;
+    if (mod && ev.key.toLowerCase() === "z" && !emCampo) { ev.preventDefault(); return ev.shiftKey ? refazer() : desfazer(); }
+    if (mod && ev.key.toLowerCase() === "y" && !emCampo) { ev.preventDefault(); return refazer(); }
+    if (emCampo || selecionado == null || !baloes[selecionado]) return;
+    const b = baloes[selecionado], passo = ev.shiftKey ? 2 : 0.3;
+    const mover = { ArrowLeft: [-passo, 0], ArrowRight: [passo, 0], ArrowUp: [0, -passo], ArrowDown: [0, passo] }[ev.key];
+    if (mover) {
+      ev.preventDefault();
+      b.x = Math.max(0, Math.min(100 - b.w, b.x + mover[0])); b.y = Math.max(0, Math.min(100 - b.h, b.y + mover[1])); b.livre = true;
+      posicionar(camada.children[selecionado], b); marcar(); agendar(200);
+    } else if (ev.key === "[" || ev.key === "]") {
+      ev.preventDefault();
+      b.rotacao = Math.max(-180, Math.min(180, (b.rotacao || 0) + (ev.key === "]" ? 1 : -1) * (ev.shiftKey ? 15 : 1))) || null;
+      b.giro_ajustado = true;
+      posicionar(camada.children[selecionado], b); lista.children[selecionado]?.querySelector(".campo-giro")?.valor(b.rotacao || 0); marcar(); agendar(200);
+    } else if (ev.key === "Delete") { ev.preventDefault(); removerBalao(selecionado); }
+  };
+  document.addEventListener("keydown", teclas);
 
   // ----- lista de balões -----
   function desenharLista() {
@@ -870,16 +1069,20 @@ async function telaPagina(id) {
       fonte.aoMudar(() => { b.fonte = fonte.valor() || null; marcar(); agendar(0); });
       const escala = h("input", { type: "range", min: 0.5, max: 1.8, step: 0.05, value: b.escala || 1 });
       escala.oninput = () => { b.escala = Number(escala.value); marcar(); agendar(); };
-      const cor = h("select", {}, [["", "cor automática"], ["#111111", "texto escuro"], ["#ffffff", "texto claro"]].map(([v, t]) => h("option", { value: v, selected: (b.cor_texto || "") === v }, t)));
-      cor.onchange = () => { b.cor_texto = cor.value || null; marcar(); agendar(0); };
-      const del = h("button", { class: "link perigo", type: "button" }, "remover");
-      del.onclick = () => { baloes.splice(i, 1); selecionado = null; marcar(); desenharCamada(); desenharLista(); agendar(0); };
+      const del = h("button", { class: "link perigo", type: "button", title: "Remover (Delete)" }, "remover");
+      del.onclick = () => removerBalao(i);
+      const dup = h("button", { class: "link", type: "button", title: "Duplicar" }, "duplicar");
+      dup.onclick = (ev) => { ev.stopPropagation(); duplicarBalao(i); };
+      const estiloAberto = abertos.has(i);
+      const det = h("details", { class: "estilo", open: estiloAberto }, h("summary", {}, "🎨 Estilo do texto", resumoEstilo(b)), ...painelEstilo(b, i));
+      det.ontoggle = () => (det.open ? abertos.add(i) : abertos.delete(i));
       return h("div", { class: `item ${selecionado === i ? "sel" : ""}`, onclick: () => selecionar(i) },
-        h("div", { class: "item-topo" }, h("b", {}, i + 1), tipo, del),
+        h("div", { class: "item-topo" }, h("b", {}, i + 1), tipo, dup, del),
         b.original && h("p", { class: "orig" }, b.original),
         area,
-        h("div", { class: "item-opcoes" }, limpeza, cor, h("label", { class: "check" }, "tamanho", escala)),
+        h("div", { class: "item-opcoes" }, limpeza, h("label", { class: "check" }, "tamanho", escala)),
         fonte,
+        det,
         h("small", { class: "aviso-item" }));
     }));
     marcarProblemas();
@@ -997,10 +1200,10 @@ async function telaPagina(id) {
           h("span", {}, `${idx + 1} / ${vizinhas.length}`, " ", etiqueta),
           h("button", { class: "btn", disabled: !prox, onclick: prox && sair(`#/pagina/${prox?.id}`) }, "Próxima ›")),
         palco,
-        h("p", { class: "dica" }, "Você vê o resultado final. Arraste a caixa para mover o texto; puxe o canto amarelo para mudar o tamanho. Caixa vermelha = algo para conferir.")),
+        h("p", { class: "dica" }, "Você vê o resultado final. Arraste a caixa para mover o texto; puxe o canto amarelo para mudar o tamanho e a bolinha de cima para girar. Caixa vermelha = algo para conferir.")),
       h("aside", { class: "editor-lado cartao" },
         h("label", {}, "Modelo de IA", modelo),
-        h("div", { class: "linha" }, btnIA, btnNovo),
+        h("div", { class: "linha" }, btnIA, btnNovo, btnDesfazer, btnRefazer),
         h("label", { class: "check" }, maiusculas, "Texto em MAIÚSCULAS"),
         caixaRevisao,
         lista,
@@ -1010,6 +1213,7 @@ async function telaPagina(id) {
   desenharCamada();
   desenharLista();
   mostrarRevisao(pagina.revisao);
+  atualizarHistorico();
   await redesenhar();
 }
 
