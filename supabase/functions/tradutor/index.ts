@@ -194,7 +194,20 @@ function limitar(n: unknown, min = 0, max = 100) {
   return Math.min(max, Math.max(min, v));
 }
 
-function promptSistema(o: { tipo: string; origem: string; destino: string; titulo: string; glossario?: string; contexto?: string }) {
+// O que entra na tradução (vale para traduzir e para revisar).
+type Escopo = { placas: boolean; sfx: boolean };
+function escopoDa(obra: any): Escopo {
+  return { placas: obra?.traduzir_placas !== false, sfx: obra?.traduzir_sfx === true };
+}
+function regrasEscopo(e: Escopo, destino: string) {
+  return `O QUE TRADUZIR (analise cada texto antes de decidir; na dúvida sobre algo irrelevante, NÃO inclua):
+- SEMPRE: falas, gritos, pensamentos, caixas de narração e mensagens que os personagens leem ou escrevem (celular, carta, bilhete).
+- ${e.placas ? "SÓ SE IMPORTAR PARA A HISTÓRIA" : "NÃO"}: placas, letreiros, telas, avisos, títulos e outros textos escritos na cena${e.placas ? " (ignore os que são só enfeite do cenário ou não mudam nada para o leitor)" : ""}.
+- ${e.sfx ? "SIM, mas só os legíveis e com sentido" : "NÃO"}: efeitos sonoros / onomatopeias desenhados na arte (BAM, DOH, ARGH, 쾅, ドン…).
+- NUNCA: marca d'água, créditos da scan, nome/logo de site, número de página, assinatura do autor, texto ilegível ou cortado na borda, letras soltas sem sentido, texto que já está em ${destino}, texto que ficaria igual traduzido (só um nome, só "...", "?!", só números).`;
+}
+
+function promptSistema(o: { tipo: string; origem: string; destino: string; titulo: string; glossario?: string; contexto?: string; escopo: Escopo }) {
   const ordem = o.tipo === "manga"
     ? "Mangá japonês: a ordem de leitura é da direita para a esquerda, de cima para baixo."
     : "A ordem de leitura é de cima para baixo e da esquerda para a direita.";
@@ -202,7 +215,9 @@ function promptSistema(o: { tipo: string; origem: string; destino: string; titul
 Obra: "${o.titulo}" (${o.tipo}). Idioma de origem: ${o.origem === "auto" ? "detecte automaticamente" : o.origem}. Traduza para: ${o.destino}.
 ${ordem}
 
-Tarefa: encontre TODO texto da imagem (balões de fala, gritos, pensamentos, caixas de narração, placas e onomatopeias) e traduza.
+Tarefa: leia a página inteira, entenda a cena e traduza os textos que o leitor PRECISA ler — não tudo o que tem letra.
+${regrasEscopo(o.escopo, o.destino)}
+
 Regras de tradução:
 - Tradução natural e fluida, como uma scan de qualidade; mantenha o tom, a personalidade e as gírias de cada personagem.
 - Não traduza literalmente; adapte expressões e piadas. Mantenha nomes próprios como estão (ou como no glossário).
@@ -219,19 +234,22 @@ Responda APENAS com JSON neste formato, sem nenhum texto antes ou depois:
 tipo pode ser: fala, grito, pensamento, narracao, placa, sfx. Ordene na ordem de leitura. Se não houver texto, responda {"baloes":[]}.`;
 }
 
-function promptRevisao(o: { destino: string; glossario?: string; baloes: any[] }) {
+function promptRevisao(o: { destino: string; glossario?: string; baloes: any[]; escopo: Escopo }) {
   return `Você é o revisor final de uma scanlation traduzida para ${o.destino}.
 Você recebe DUAS imagens: a primeira é a página ORIGINAL, a segunda é a página TRADUZIDA (resultado final).
 Lista numerada dos balões traduzidos (índice começa em 0):
 ${o.baloes.map((b, i) => `${i}. [${b.tipo || "fala"}] original: ${JSON.stringify(b.original || "")} | tradução: ${JSON.stringify(b.traducao || "")}`).join("\n")}
 ${o.glossario ? `\nGlossário obrigatório:\n${o.glossario}\n` : ""}
+${regrasEscopo(o.escopo, o.destino)}
+
 Verifique na imagem traduzida:
 1. Texto ORIGINAL que ainda aparece (letras, pedaços de letras, pontuação) — tipo "sobrou_original".
-2. Texto que existe na original mas não foi traduzido nem está na lista — tipo "faltando" (informe as caixas).
+2. Texto que DEVE ser traduzido (pelas regras acima) e não foi — vai em "faltando" (informe as caixas). Não ponha ali o que as regras mandam deixar sem traduzir.
 3. Tradução cortada, saindo do balão, pequena demais ou ilegível — tipo "layout".
 4. Tradução errada, sem sentido, literal demais ou com erro de português — tipo "traducao" (dê a correção).
 5. Onde o texto original foi apagado: mancha, borrão, retângulo/caixa de cor diferente, degradê quebrado, traço do desenho cortado ou fundo que não combina com o resto — tipo "mancha".
 6. Tradução com uma letra ou sílaba por linha, palavra cortada no meio, texto encostando/passando da borda ou dos espinhos do balão — tipo "layout" (em "correcao", se ajudar, uma versão mais curta do texto).
+7. Balão da lista que NÃO deveria ter sido traduzido pelas regras acima (marca d'água, crédito, enfeite, texto igual ao original${o.escopo.sfx ? "" : ", efeito sonoro"}${o.escopo.placas ? "" : ", placa"}) — tipo "desnecessario" (o site volta a mostrar o original ali).
 Olhe cada balão com atenção, detalhe por detalhe, comparando as duas imagens.
 
 Responda APENAS com JSON:
@@ -272,9 +290,18 @@ function normalizarBalao(b: any) {
   };
 }
 
-function lerBaloes(conteudo: string) {
+// Tira o que não precisa de tradução: vazio, igual ao original e (se a obra não quer) efeitos sonoros.
+const semSinais = (t: string) => t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\p{L}\p{N}]+/gu, "");
+function precisaTraduzir(b: any, e: Escopo) {
+  if (!b.traducao.trim()) return false;
+  if (!e.sfx && b.tipo === "sfx") return false;
+  if (!e.placas && b.tipo === "placa") return false;
+  const o = semSinais(b.original), t = semSinais(b.traducao);
+  return !(o === t || (!t && !o));
+}
+function lerBaloes(conteudo: string, e: Escopo) {
   const parsed = lerJson(conteudo);
-  return (Array.isArray(parsed.baloes) ? parsed.baloes : []).map(normalizarBalao);
+  return (Array.isArray(parsed.baloes) ? parsed.baloes : []).map(normalizarBalao).filter((b: any) => precisaTraduzir(b, e));
 }
 
 async function provedorDo(userId: string) {
@@ -840,7 +867,7 @@ Deno.serve(async (req) => {
 
       const { data: pagina, error: e1 } = await admin
         .from("paginas")
-        .select("id, user_id, ordem, original_path, capitulo_id, capitulos(numero, obra_id, obras(titulo, tipo, idioma_origem, idioma_destino, glossario))")
+        .select("id, user_id, ordem, original_path, capitulo_id, capitulos(numero, obra_id, obras(titulo, tipo, idioma_origem, idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
         .eq("id", corpo.pagina_id)
         .maybeSingle();
       if (e1) throw e1;
@@ -867,11 +894,11 @@ Deno.serve(async (req) => {
         if (e2 || !url) throw new Error("Não consegui abrir a imagem original.");
         const sistema = promptSistema({
           tipo: obra?.tipo || "manhwa", origem: obra?.idioma_origem || "auto", destino,
-          titulo: obra?.titulo || "", glossario: obra?.glossario || "", contexto,
+          titulo: obra?.titulo || "", glossario: obra?.glossario || "", contexto, escopo: escopoDa(obra),
         });
 
         const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [url.signedUrl], corpo.esforco);
-        const baloes = lerBaloes(conteudo);
+        const baloes = lerBaloes(conteudo, escopoDa(obra));
         await admin.from("paginas").update({
           baloes, modelo, status: "traduzida", erro: null, updated_at: new Date().toISOString(),
         }).eq("id", pagina.id);
@@ -888,7 +915,7 @@ Deno.serve(async (req) => {
       if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexão IA." }, 400);
       const { data: pagina } = await admin
         .from("paginas")
-        .select("id, user_id, original_path, traduzida_path, baloes, capitulos(obras(idioma_destino, glossario))")
+        .select("id, user_id, original_path, traduzida_path, baloes, capitulos(obras(idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
         .eq("id", corpo.pagina_id).maybeSingle();
       if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
       if (!pagina.traduzida_path) return json({ erro: "Salve a página traduzida antes de revisar." }, 400);
@@ -898,7 +925,7 @@ Deno.serve(async (req) => {
       const { data: u1 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.original_path, user.id), 900);
       const { data: u2 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.traduzida_path, user.id), 900);
       if (!u1 || !u2) throw new Error("Não consegui abrir as imagens da página.");
-      const sistema = promptRevisao({ destino: obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)", glossario: obra?.glossario || "", baloes: (pagina.baloes as any[]) || [] });
+      const sistema = promptRevisao({ destino: obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)", glossario: obra?.glossario || "", baloes: (pagina.baloes as any[]) || [], escopo: escopoDa(obra) });
       const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Revise a página traduzida e devolva só o JSON.", [u1.signedUrl, u2.signedUrl], corpo.esforco);
       const r = lerJson(conteudo);
       const problemas = (Array.isArray(r.problemas) ? r.problemas : []).map((p: any) => ({
@@ -907,7 +934,7 @@ Deno.serve(async (req) => {
         descricao: String(p.descricao || "").slice(0, 300),
         correcao: p.correcao ? String(p.correcao).slice(0, 1000) : null,
       }));
-      const faltando = (Array.isArray(r.faltando) ? r.faltando : []).map(normalizarBalao).filter((b: any) => b.traducao.trim());
+      const faltando = (Array.isArray(r.faltando) ? r.faltando : []).map(normalizarBalao).filter((b: any) => precisaTraduzir(b, escopoDa(obra)));
       return json({ ok: !!r.ok && !problemas.length && !faltando.length, nota: Number(r.nota) || null, problemas, faltando, modelo });
     }
 

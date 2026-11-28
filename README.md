@@ -23,6 +23,7 @@ Site para traduzir **mangá, manhwa, manhua e comics** com IA da OpenAI (modelo 
 
 ## Qualidade da tradução
 - **Limpeza do texto original** (`js/limpeza.js`): o site encontra as letras de verdade em volta da caixa que a IA indicou (mesmo que ela erre a posição), apaga e **redesenha o fundo** — cor lisa em balões, preenchimento pelos vizinhos sobre desenho.
+- **O que traduzir** (em Editar obra): a IA lê a página e só traduz o que o leitor precisa — falas, pensamentos, narração e mensagens sempre; placas e telas só quando importam; efeitos sonoros só se você marcar. Marca d'água, créditos, enfeites, nomes soltos e texto que já está em português ficam como estão. A revisão também desfaz traduções que não eram necessárias.
 - **Formato do balão** (`js/balao.js`): o site acha o balão de verdade na imagem (oval, caixa, tela de celular, balão de grito com espinhos), apaga as letras preenchendo com o fundo do próprio balão e escreve a tradução seguindo o formato dele — linhas mais largas no meio, mais curtas nas pontas, sem cortar palavras.
 - **Texto sobre o desenho** (`js/repintura.js`): efeitos sonoros e texto fora de balão são redesenhados pela **IA de imagem da sua conta** (qualidade máxima, só na área das letras). O resultado fica guardado como um remendo e entra na imagem final. Dá para desligar na página do capítulo ("redesenhar a arte com a IA de imagem") e refazer um balão no editor (**🎨 Redesenhar arte**).
 - **Raciocínio máximo**: tradução e revisão pedem o maior esforço de raciocínio que o modelo aceita.

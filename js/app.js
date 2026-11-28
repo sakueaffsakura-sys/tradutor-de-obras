@@ -217,6 +217,8 @@ function formObra(obra = null, aoSalvar) {
     glossario: h("textarea", { rows: 4, placeholder: "Um por linha. Ex.:\n성진우 = Sung Jinwoo\n헌터 = Caçador" }, obra?.glossario || ""),
     capa: h("input", { type: "file", accept: "image/*" }),
     fonte: seletorFonte(obra?.fonte || "", "Automática (por tipo de balão)"),
+    placas: h("input", { type: "checkbox", checked: obra ? obra.traduzir_placas !== false : true }),
+    sfx: h("input", { type: "checkbox", checked: obra ? obra.traduzir_sfx === true : false }),
   };
   const btn = h("button", { class: "btn primario", type: "submit" }, obra ? "Salvar alterações" : "Criar obra");
   const form = h("form", {
@@ -229,6 +231,7 @@ function formObra(obra = null, aoSalvar) {
           titulo: f.titulo.value.trim(), tipo: f.tipo.value, idioma_origem: f.origem.value,
           idioma_destino: f.destino.value, descricao: f.descricao.value.trim() || null, glossario: f.glossario.value.trim() || null,
           fonte: f.fonte.valor() || null,
+          traduzir_placas: f.placas.checked, traduzir_sfx: f.sfx.checked,
         };
         let salvo = obra
           ? checar(await sb.from("obras").update(dados).eq("id", obra.id).select().single())
@@ -254,6 +257,12 @@ function formObra(obra = null, aoSalvar) {
     ),
     h("label", {}, "Traduzir para", f.destino),
     h("label", {}, "Descrição", f.descricao),
+    h("fieldset", { class: "o-que-traduzir" },
+      h("legend", {}, "O que traduzir"),
+      h("small", {}, "A IA analisa cada texto e só traduz o que o leitor precisa. Marca d'água, créditos, enfeites, nomes e texto que já está em português nunca são traduzidos."),
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: true, disabled: true }), "Falas, pensamentos, narração e mensagens (sempre)"),
+      h("label", { class: "check" }, f.placas, "Placas, telas e avisos — só os que importam para a história"),
+      h("label", { class: "check" }, f.sfx, "Efeitos sonoros (BAM, ARGH…) — redesenha a arte embaixo, demora mais")),
     h("label", {}, "Glossário de nomes e termos", h("small", {}, "A IA vai usar sempre estes termos — deixa a tradução consistente."), f.glossario),
     h("label", {}, "Fonte da tradução", h("small", {}, "As fontes ficam guardadas no site; outras podem vir do Google Fonts (ex.: Google: Roboto)."), f.fonte),
     h("label", {}, "Capa", f.capa),
@@ -446,7 +455,7 @@ async function traduzirESalvar(pagina, obra, modelo) {
   const r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
   const img = await carregarImagem(pagina.original_path);
   // ajusta as caixas às letras reais da imagem (a IA erra as posições)
-  const baloes = refinarBaloes(img, r.baloes || []);
+  const baloes = refinarBaloes(img, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
   let falhas = [];
   try {
     falhas = await repintarArte({ ...pagina, baloes }, obra, modelo, baloes, img);
@@ -543,6 +552,13 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
     // caixas brancas que a revisão antiga colocava sobre o desenho: volta para apagar/redesenhar
     for (const b of baloes) if (b.limpeza === "caixa" && b.ampliado >= 1) { b.limpeza = "auto"; delete b.ampliado; }
     const corrigidos = [];
+    // textos que a obra não quer traduzidos (feitos pela IA): voltam ao original
+    const fora = baloes.filter((b) => String(b.original || "").trim() && !querTraduzir(b, obra));
+    if (fora.length) {
+      baloes = baloes.filter((b) => !fora.includes(b));
+      fora.forEach((b) => descartarRemendo(b));
+      corrigidos.push(...fora.map((b) => ({ tipo: "desnecessario", descricao: `“${b.original}” não precisa de tradução — voltou ao original.` })));
+    }
     let falhas = [], salvo = null, r = null, aplicados = [];
     for (let rodada = 1; ; rodada++) {
       const nome = rodada > 1 ? ` (${rodada}ª rodada)` : "";
@@ -561,9 +577,14 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
       aoPasso?.("IA revisando" + nome);
       r = await chamarIA("revisar", { pagina_id: pagina.id, modelo });
       aplicados = aplicarRevisao(r, baloes, fundos);
-      if (r.faltando?.length) {
-        baloes = baloes.concat(refinarBaloes(img, r.faltando));
-        aplicados.push(...r.faltando.map(() => ({ tipo: "faltando", descricao: "Texto que faltava foi adicionado." })));
+      if (baloes.some((b) => b._remover)) {
+        baloes.filter((b) => b._remover).forEach((b) => descartarRemendo(b));
+        baloes = baloes.filter((b) => !b._remover);
+      }
+      const novos = (r.faltando || []).filter((b) => querTraduzir(b, obra));
+      if (novos.length) {
+        baloes = baloes.concat(refinarBaloes(img, novos));
+        aplicados.push(...novos.map(() => ({ tipo: "faltando", descricao: "Texto que faltava foi adicionado." })));
       }
       if (!aplicados.length) break;
       corrigidos.push(...aplicados);
@@ -582,13 +603,26 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
   }
 }
 
+// O que a obra quer traduzido (falas sempre; placas e efeitos sonoros conforme a obra).
+function querTraduzir(b, obra) {
+  if (b.tipo === "sfx") return obra?.traduzir_sfx === true;
+  if (b.tipo === "placa") return obra?.traduzir_placas !== false;
+  return true;
+}
+function descartarRemendo(b) {
+  if (b.repintura?.path) { sb.storage.from(BUCKET).remove([b.repintura.path]).catch(() => {}); cacheRemendo.delete(b.repintura.path); }
+}
+
 // Aplica nos balões as correções que a IA da revisão apontou. Devolve as que foram aplicadas.
 function aplicarRevisao(r, baloes, fundos) {
   const aplicados = [];
   for (const p of r.problemas || []) {
     const b = p.balao != null ? baloes[p.balao] : null;
-    if (!b) continue;
-    if (p.tipo === "traducao" && p.correcao && p.correcao.trim() !== String(b.traducao || "").trim()) {
+    if (!b || b._remover) continue;
+    if (p.tipo === "desnecessario" && String(b.original || "").trim()) {
+      if (!p.descricao) p.descricao = "Texto que não precisava de tradução voltou ao original.";
+      b._remover = true; aplicados.push(p);
+    } else if (p.tipo === "traducao" && p.correcao && p.correcao.trim() !== String(b.traducao || "").trim()) {
       b.traducao = p.correcao; aplicados.push(p);
     } else if (p.tipo === "sobrou_original") {
       const modo = modoLimpeza(b);

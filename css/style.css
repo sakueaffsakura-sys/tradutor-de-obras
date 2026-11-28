@@ -275,3 +275,9 @@ details.cartao[open] summary { margin-bottom: 10px; }
 .juntar .linha input { flex: 1; min-width: 160px; }
 .conflito { display: flex; flex-direction: column; gap: 8px; border: 2px dashed var(--amarelo); border-radius: 12px; padding: 12px; }
 .conflito p { margin: 0; }
+
+/* o que traduzir (obra) */
+.o-que-traduzir { border: 1px solid var(--borda, #333); border-radius: 10px; padding: 10px 12px; display: grid; gap: 6px; margin: 0; }
+.o-que-traduzir legend { padding: 0 6px; font-weight: 600; }
+.o-que-traduzir .check { display: flex; gap: 8px; align-items: flex-start; font-weight: normal; }
+.o-que-traduzir .check input { width: auto; margin-top: 3px; }
