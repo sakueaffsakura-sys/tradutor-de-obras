@@ -204,7 +204,9 @@ function regrasEscopo(e: Escopo, destino: string) {
 - SEMPRE: falas, gritos, pensamentos, caixas de narração e mensagens que os personagens leem ou escrevem (celular, carta, bilhete).
 - ${e.placas ? "SÓ SE IMPORTAR PARA A HISTÓRIA" : "NÃO"}: placas, letreiros, telas, avisos, títulos e outros textos escritos na cena${e.placas ? " (ignore os que são só enfeite do cenário ou não mudam nada para o leitor)" : ""}.
 - ${e.sfx ? "SIM, mas só os legíveis e com sentido" : "NÃO"}: efeitos sonoros / onomatopeias desenhados na arte (BAM, DOH, ARGH, 쾅, ドン…).
-- NUNCA: marca d'água, créditos da scan, nome/logo de site, número de página, assinatura do autor, texto ilegível ou cortado na borda, letras soltas sem sentido, texto que já está em ${destino}, texto que ficaria igual traduzido (só um nome, só "...", "?!", só números).`;
+- NUNCA: marca d'água, créditos da scan, nome/logo de site, número de página, assinatura do autor, texto ilegível, letras soltas sem sentido, texto que já está em ${destino}, texto que ficaria igual traduzido (só um nome, só "...", "?!", só números).
+- Balão CORTADO pela borda de cima ou de baixo da imagem (continua na página vizinha): traduza mesmo assim, com o texto que dá para ler, e marque a caixa até a borda — o site junta as páginas.
+- Antes de responder, confira a imagem de novo de cima a baixo: TODO balão de fala/pensamento/narração tem que estar na lista (balão esquecido fica em inglês na página final). Dois balões grudados = duas entradas, cada uma com a caixa do próprio texto.`;
 }
 
 function promptSistema(o: { tipo: string; origem: string; destino: string; titulo: string; glossario?: string; contexto?: string; escopo: Escopo; parte?: { i: number; n: number } }) {
@@ -217,7 +219,7 @@ ${ordem}
 
 Tarefa: leia a página inteira, entenda a cena e traduza os textos que o leitor PRECISA ler — não tudo o que tem letra.
 ${regrasEscopo(o.escopo, o.destino)}
-${o.parte ? `\nATENÇÃO: esta imagem é o TRECHO ${o.parte.i} de ${o.parte.n} de uma página longa (webtoon). As posições são em porcentagem DESTE trecho.${o.parte.i > 1 ? " Ignore texto cortado pela borda de CIMA (ele aparece inteiro no trecho anterior)." : ""}${o.parte.i < o.parte.n ? " Ignore texto cortado pela borda de BAIXO (ele aparece inteiro no próximo trecho)." : ""}\n` : ""}
+${o.parte ? `\nATENÇÃO: esta imagem é o TRECHO ${o.parte.i} de ${o.parte.n} de uma página longa (webtoon). As posições são em porcentagem DESTE trecho. Os trechos se sobrepõem: texto cortado pela borda do trecho também aparece inteiro no trecho vizinho — traduza mesmo assim o que dá para ler; o site tira as repetições.\n` : ""}
 Regras de tradução:
 - Tradução natural e fluida, como uma scan de qualidade; mantenha o tom, a personalidade e as gírias de cada personagem.
 - Não traduza literalmente; adapte expressões e piadas. Mantenha nomes próprios como estão (ou como no glossário).

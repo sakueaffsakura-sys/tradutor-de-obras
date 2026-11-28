@@ -100,7 +100,7 @@ export async function renderizar(img, baloes, opcoes = {}) {
   const geos = baloes.map((b) => {
     const modo = modoLimpeza(b);
     if (modo === "nenhuma" || modo === "caixa") return null;
-    return geoDoBalao(img, ctx, W, H, b);
+    return geoDoBalao(img, ctx, W, H, b, baloes);
   });
 
   // remendos redesenhados pela IA de imagem (guardados no armazenamento)
@@ -175,6 +175,12 @@ export async function renderizar(img, baloes, opcoes = {}) {
         const ci = geo.caixaInterior, f = geo.forma?.folga || 4;
         x = ci.x + f; y = ci.y + f; w = Math.max(8, ci.w - 2 * f); h = Math.max(8, ci.h - 2 * f);
       } else {
+        // a tradução pode usar pelo menos o espaço que o texto original ocupava (a área da IA às vezes vem estreita)
+        if (!b.livre) {
+          const t = caixaTexto(b, W, H);
+          const x0 = Math.min(x, t.x), y0 = Math.min(y, t.y), x1 = Math.max(x + w, t.x + t.w), y1 = Math.max(y + h, t.y + t.h);
+          x = x0; y = y0; w = x1 - x0; h = y1 - y0;
+        }
         // caixa estreita demais (IA errou): alarga até caber a palavra mais longa num tamanho legível
         aplicarFonte(ctx, nome, minimo * 1.5, b);
         const maior = Math.max(...texto.split(/\s+/).map((p) => ctx.measureText(p).width));
@@ -208,14 +214,16 @@ export async function renderizar(img, baloes, opcoes = {}) {
 
 // A análise do balão só depende da imagem original e das caixas: guarda para não refazer a cada redesenho.
 const cacheGeo = new WeakMap();
-function geoDoBalao(img, ctx, W, H, b) {
+function geoDoBalao(img, ctx, W, H, b, todos = []) {
   const t = caixaTexto(b, W, H), a = px(b, W, H);
-  const chave = [t.x, t.y, t.w, t.h, a.x, a.y, a.w, a.h].map(Math.round).join(",");
+  // textos dos outros balões (para dividir balões grudados)
+  const outros = todos.filter((o) => o !== b && modoLimpeza(o) !== "nenhuma").map((o) => caixaTexto(o, W, H));
+  const chave = [t.x, t.y, t.w, t.h, a.x, a.y, a.w, a.h, ...outros.flatMap((o) => [o.x, o.y, o.w, o.h])].map(Math.round).join(",");
   let m = cacheGeo.get(img);
   if (!m) { m = new Map(); cacheGeo.set(img, m); }
   if (!m.has(chave)) {
     let g = null;
-    try { g = analisarBalao(ctx, W, H, t, a); } catch { g = null; }
+    try { g = analisarBalao(ctx, W, H, t, a, outros); } catch { g = null; }
     if (m.size > 300) m.clear();
     m.set(chave, g);
   }
@@ -229,7 +237,7 @@ export function fundosDosBaloes(img, baloes) {
   c.width = W; c.height = H;
   const ctx = c.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, W, H);
-  return baloes.map((b) => (geoDoBalao(img, ctx, W, H, b)?.liso ? "liso" : "arte"));
+  return baloes.map((b) => (geoDoBalao(img, ctx, W, H, b, baloes)?.liso ? "liso" : "arte"));
 }
 
 // Depois da IA: ajusta cada balão às letras de verdade da imagem.
@@ -241,7 +249,8 @@ export function refinarBaloes(img, baloes) {
   c.width = W; c.height = H;
   const ctx = c.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, W, H);
-  return baloes.map((b0) => ajustarGiro(ctx, W, H, refinarUm(ctx, W, H, b0)));
+  const outrosDe = (b0) => baloes.filter((o) => o !== b0 && modoLimpeza(o) !== "nenhuma").map((o) => caixaTexto(o, W, H));
+  return baloes.map((b0) => ajustarGiro(ctx, W, H, refinarUm(ctx, W, H, b0, outrosDe(b0))));
 }
 
 // Texto inclinado: usa o ângulo da IA ou mede nas letras (efeitos sonoros, placas e texto sobre o desenho)
@@ -262,14 +271,14 @@ function ajustarGiro(ctx, W, H, b) {
   return b;
 }
 
-function refinarUm(ctx, W, H, b0) {
+function refinarUm(ctx, W, H, b0, outros = []) {
   {
     const b = { ...b0 };
     if (modoLimpeza(b) === "nenhuma") return b;
     const pct = (v, T) => Math.round((v / T) * 10000) / 100;
     // balão liso detectado: caixa do texto = letras de verdade; área = interior do balão
     let geo = null;
-    try { geo = analisarBalao(ctx, W, H, caixaTexto(b, W, H), px(b, W, H)); } catch { geo = null; }
+    try { geo = analisarBalao(ctx, W, H, caixaTexto(b, W, H), px(b, W, H), outros); } catch { geo = null; }
     if (geo?.liso && geo.caixaTexto) {
       const t = geo.caixaTexto;
       b.tx = pct(t.x, W); b.ty = pct(t.y, H); b.tw = pct(t.w, W); b.th = pct(t.h, H);

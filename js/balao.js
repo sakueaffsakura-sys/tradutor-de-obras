@@ -85,11 +85,13 @@ function fundoDoBalao(pode, sementes, w, h, r) {
  * txt e area em pixels {x,y,w,h}. Devolve null (não deu para analisar) ou:
  * { liso, fechado, cor, R, interior, buracos, caixaInterior, caixaTexto, forma }
  */
-export function analisarBalao(ctx, W, H, txt, area) {
+// outros = caixas de texto (em pixels) dos outros balões da página: balões grudados (dois balões ligados,
+// sem traço entre eles) viram uma região só; cada um fica com a parte mais perto do próprio texto.
+export function analisarBalao(ctx, W, H, txt, area, outros = []) {
   // janela em volta do texto; se o balão passar da janela, aumenta (balão grande com texto pequeno)
   let primeiro = null;
   for (const fator of [0.9, 2.2, 4.5]) {
-    const r = analisarJanela(ctx, W, H, txt, area, fator);
+    const r = analisarJanela(ctx, W, H, txt, area, fator, outros);
     if (!r || !r.liso || r.fechado) return r && !r.liso && primeiro ? primeiro : r;
     primeiro = primeiro || r;
     const R = r.R;
@@ -99,7 +101,7 @@ export function analisarBalao(ctx, W, H, txt, area) {
   return primeiro;
 }
 
-function analisarJanela(ctx, W, H, txt, area, fator) {
+function analisarJanela(ctx, W, H, txt, area, fator, outros) {
   const ux = Math.min(txt.x, area.x), uy = Math.min(txt.y, area.y);
   const uw = Math.max(txt.x + txt.w, area.x + area.w) - ux, uh = Math.max(txt.y + txt.h, area.y + area.h) - uy;
   const m = Math.max(40, Math.max(uw, uh) * fator);
@@ -123,8 +125,13 @@ function analisarJanela(ctx, W, H, txt, area, fator) {
     const v = Math.max(Math.abs(d[i * 4] - cor[0]), Math.abs(d[i * 4 + 1] - cor[1]), Math.abs(d[i * 4 + 2] - cor[2]));
     pode[i] = v <= tol ? 1 : 0;
   }
+  // sementes só no MEIO do texto: a caixa da IA costuma passar da borda do balão, e semente fora
+  // dele faria o "fundo do balão" vazar para o fundo da página
   const sementes = [];
-  for (let y = tc.y; y < tc.y + tc.h; y++) for (let x = tc.x; x < tc.x + tc.w; x++) sementes.push(y * w + x);
+  const cx = tc.x + tc.w / 2, cy = tc.y + tc.h / 2, raio = Math.max(4, Math.min(tc.w, tc.h) * 0.2);
+  for (let y = Math.max(0, Math.floor(cy - raio)); y <= Math.min(h - 1, Math.ceil(cy + raio)); y++)
+    for (let x = Math.max(0, Math.floor(cx - raio)); x <= Math.min(w - 1, Math.ceil(cx + raio)); x++)
+      if ((x - cx) ** 2 + (y - cy) ** 2 <= raio * raio) sementes.push(y * w + x);
   // tenta sem fechar frestas e depois fechando frestas cada vez maiores, até o balão ficar fechado
   let F = null, areaF = 0, bordaF = 0;
   for (const r of [0, 2, 3.5, 5]) {
@@ -153,11 +160,27 @@ function analisarJanela(ctx, W, H, txt, area, fator) {
   for (let x = 0; x < w; x++) bordas.push(x, (h - 1) * w + x);
   for (let y = 0; y < h; y++) bordas.push(y * w, y * w + w - 1);
   const fora = inundar(naoF, bordas, w, h);
+  // balões grudados: os textos de outros balões que caem nesta região dividem a região com este
+  const meu = { x: txt.x - R.x, y: txt.y - R.y, w: txt.w, h: txt.h };
+  const vizinhos = (outros || []).map((o) => ({ x: o.x - R.x, y: o.y - R.y, w: o.w, h: o.h })).filter((o) => {
+    const ox = Math.round(o.x + o.w / 2), oy = Math.round(o.y + o.h / 2);
+    if (ox < 0 || oy < 0 || ox >= w || oy >= h) return false;
+    const i = oy * w + ox;
+    const mesmo = Math.abs(o.x - meu.x) < 2 && Math.abs(o.y - meu.y) < 2 && Math.abs(o.w - meu.w) < 2 && Math.abs(o.h - meu.h) < 2;
+    return !mesmo && (F[i] || (!F[i] && !fora[i]));
+  });
+  const distRet = (x, y, r) => { const dx = Math.max(r.x - x, 0, x - (r.x + r.w)), dy = Math.max(r.y - y, 0, y - (r.y + r.h)); return dx * dx + dy * dy; };
+  const meuLado = vizinhos.length ? (i) => {
+    const x = i % w, y = (i - x) / w, d = distRet(x, y, meu);
+    for (const o of vizinhos) if (distRet(x, y, o) < d) return false;
+    return true;
+  } : () => true;
   const buracos = new Uint8Array(n);
   const interior = new Uint8Array(n);
   let bx0 = w, by0 = h, bx1 = -1, by1 = -1, nb = 0;
   let ix0 = w, iy0 = h, ix1 = -1, iy1 = -1;
   for (let i = 0; i < n; i++) {
+    if ((F[i] || !fora[i]) && !meuLado(i)) continue;
     if (!F[i] && !fora[i]) {
       buracos[i] = 1; nb++;
       const x = i % w, y = (i - x) / w;
@@ -229,21 +252,13 @@ export function limparBalao(ctx, geo) {
   const w = R.w, h = R.h, n = w * h;
   const img = ctx.getImageData(R.x, R.y, w, h);
   const d = img.data, cor = geo.cor;
+  // letras + uma faixa de 5 px em volta: a compressão da imagem deixa um "fantasma" claro em volta das
+  // letras que, se ficar, aparece como contorno das letras antigas atrás da tradução
+  const naoBuraco = new Uint8Array(n);
+  for (let i = 0; i < n; i++) naoBuraco[i] = buracos[i] ? 0 : 1;
+  const dist = distancia(naoBuraco, w, h);
   const alvo = new Uint8Array(n);
-  for (let i = 0; i < n; i++) alvo[i] = buracos[i];
-  // contorno suave das letras (antisserrilhado): vizinhos do buraco que fogem um pouco da cor do fundo
-  for (let passo = 0; passo < 3; passo++) {
-    const novo = alvo.slice();
-    for (let i = 0; i < n; i++) {
-      if (alvo[i] || !interior[i]) continue;
-      const x = i % w;
-      if ((x > 0 && alvo[i - 1]) || (x < w - 1 && alvo[i + 1]) || (i >= w && alvo[i - w]) || (i < n - w && alvo[i + w])) {
-        const v = Math.max(Math.abs(d[i * 4] - cor[0]), Math.abs(d[i * 4 + 1] - cor[1]), Math.abs(d[i * 4 + 2] - cor[2]));
-        if (v > 4) novo[i] = 1;
-      }
-    }
-    alvo.set(novo);
-  }
+  for (let i = 0; i < n; i++) alvo[i] = buracos[i] || (interior[i] && dist[i] <= 5) ? 1 : 0;
   // preenche de fora para dentro com a média dos vizinhos já conhecidos (segue degradês suaves)
   let pendentes = [];
   for (let i = 0; i < n; i++) if (alvo[i]) pendentes.push(i);

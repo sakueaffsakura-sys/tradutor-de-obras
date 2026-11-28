@@ -646,7 +646,8 @@ async function traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar = true
   let r;
   if (H / W <= PROPORCAO_LONGA && !sempreTrechos) r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
   else {
-    const alto = Math.round(W * 1.6), passo = Math.round(W * 1.2);
+    // trechos se sobrepõem bastante: balão alto cortado num trecho aparece inteiro no outro
+    const alto = Math.round(W * 1.8), passo = Math.round(W * 1.1);
     const trechos = [];
     for (let y = 0; ; y += passo) {
       const y0 = Math.max(0, Math.min(y, H - alto)), y1 = Math.min(H, y0 + alto);
