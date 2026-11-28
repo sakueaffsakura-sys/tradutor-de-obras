@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Comix ZIP — Tradutor de Obras",
+  "short_name": "Comix ZIP",
+  "version": "1.0.0",
+  "description": "Baixa todas as páginas dos capítulos do comix.to em ZIP/CBZ (pronto para importar no Tradutor de Obras).",
+  "icons": { "48": "icone-48.png", "96": "icone-96.png", "128": "icone-128.png" },
+  "content_scripts": [
+    {
+      "matches": ["https://comix.to/*", "https://*.comix.to/*"],
+      "js": ["comix-core.js", "conteudo.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": { "id": "comix-zip@tradutor-de-obras", "strict_min_version": "128.0" },
+    "gecko_android": { "strict_min_version": "128.0" }
+  }
+}

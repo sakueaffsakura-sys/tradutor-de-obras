@@ -2,17 +2,15 @@
 // Lê a obra e os capítulos que o próprio site mostra no seu navegador e envia para o Tradutor de Obras.
 import { normalizarObraComix } from "./importar.js";
 import { SUPABASE_URL, SUPABASE_KEY } from "./config.js";
+import "./comix-core.js";
+
+const C = globalThis.TDOCore;
 
 const FN = `${SUPABASE_URL}/functions/v1/tradutor`;
 const SITE = new URL("../", import.meta.url).href;
 const TOKEN = window.__TDO_TOKEN;
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
-if (window.__TDO_PAINEL) {
-  window.__TDO_PAINEL.mostrar();
-} else {
-  iniciar();
-}
 
 async function api(acao, dados = {}) {
   const r = await fetch(FN, {
@@ -25,124 +23,10 @@ async function api(acao, dados = {}) {
   return j;
 }
 
-function lerSync(doc = document) {
-  try { return JSON.parse(doc.getElementById("syncData")?.textContent || "{}"); } catch { return {}; }
-}
-
-function numeroDaUrl(url) {
-  const m = String(url).match(/chapter-(\d+(?:\.\d+)?)/i);
-  return m ? Number(m[1]) : null;
-}
-
-// ----- dados da obra (página da obra) -----
-function obraDaPagina(doc = document) {
-  const s = lerSync(doc);
-  const q = (sel) => doc.querySelector(sel);
-  const t = (sel) => (q(sel)?.textContent || "").replace(/\s+/g, " ").trim();
-  const img = q(".mpage__poster img");
-  let capa = img ? (img.currentSrc || img.src) : "";
-  if (img?.srcset) {
-    const partes = img.srcset.split(",").map((x) => x.trim().split(/\s+/)[0]).filter(Boolean);
-    if (partes.length) capa = new URL(partes[partes.length - 1], location.href).href;
-  }
-  return normalizarObraComix({
-    url: s.manga_url || location.href.split(/[?#]/)[0],
-    titulo: s.name || t(".mpage__title"),
-    titulo_local: t(".mpage__title"),
-    alt: t(".mpage__alts-summary"),
-    desc: q(".mpage__desc")?.innerText || "",
-    tipo: t(".mpage__badge--type"),
-    lang: t(".mpage__badge--lang"),
-    capa,
-    generos: [...doc.querySelectorAll(".mpage__details .mpage__chips a:not(.mpage__chip--tracker)")].map((a) => a.textContent.trim()).filter(Boolean),
-  });
-}
-
-function capitulosVisiveis() {
-  const vistos = new Set();
-  return [...document.querySelectorAll(".mchap-item")].map((li) => {
-    const a = li.querySelector("a.mchap-row__primary");
-    if (!a) return null;
-    const numero = numeroDaUrl(a.href);
-    const grupo = (li.querySelector(".mchap-row__group span")?.textContent || "").trim();
-    const marcado = numero != null && !vistos.has(numero);
-    if (numero != null) vistos.add(numero);
-    return { url: a.href, numero, grupo, marcado };
-  }).filter((c) => c && c.numero != null);
-}
-
-// ----- leitura de um capítulo -----
-async function abrirCapitulo(url) {
-  const atual = location.href.split("#")[0];
-  if (url.split("#")[0] === atual && document.querySelector(".rpage-page")) return { doc: document, fechar: () => {} };
-  const f = document.createElement("iframe");
-  f.style.cssText = "position:fixed;left:0;top:0;width:420px;height:760px;opacity:0.01;pointer-events:none;z-index:-1;border:0";
-  f.src = url;
-  document.body.append(f);
-  await new Promise((ok, falha) => { f.onload = ok; setTimeout(() => falha(new Error("O capítulo demorou demais para abrir.")), 45000); });
-  return { doc: f.contentDocument, fechar: () => f.remove() };
-}
-
-async function coletarImagens(doc, aoAndar) {
-  for (let i = 0; i < 60 && !doc.querySelector(".rpage-page"); i++) await esperar(500);
-  const paginas = [...doc.querySelectorAll(".rpage-page")];
-  if (!paginas.length) throw new Error("Não encontrei as páginas do capítulo (talvez precise abrir o capítulo uma vez).");
-  const urls = new Array(paginas.length).fill(null);
-  const pegar = (p) => { const img = p.querySelector("img"); return img && (img.currentSrc || img.src) ? (img.currentSrc || img.src) : null; };
-  // 1ª passada: rola página por página para o leitor carregar
-  for (let i = 0; i < paginas.length; i++) {
-    const p = paginas[i];
-    p.scrollIntoView({ block: "center" });
-    await esperar(350);
-    for (let t = 0; t < 40 && !(urls[i] = pegar(p)); t++) await esperar(300);
-    aoAndar?.(i + 1, paginas.length);
-  }
-  // 2ª e 3ª passadas: volta nas que faltaram, esperando mais
-  for (let volta = 0; volta < 2 && urls.some((u) => !u); volta++) {
-    for (let i = 0; i < paginas.length; i++) {
-      if (urls[i]) continue;
-      paginas[i].scrollIntoView({ block: "start" });
-      await esperar(1200);
-      for (let t = 0; t < 50 && !(urls[i] = pegar(paginas[i])); t++) await esperar(400);
-    }
-  }
-  if (doc === document) window.scrollTo(0, 0);
-  const faltando = urls.filter((u) => !u).length;
-  if (faltando) throw new Error(`${faltando} página(s) não carregaram. Tente de novo.`);
-  return urls;
-}
-
-function tipoPorBytes(b) {
-  if (b[0] === 0xff && b[1] === 0xd8) return "image/jpeg";
-  if (b[0] === 0x89 && b[1] === 0x50) return "image/png";
-  if (b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) return "image/webp";
-  if (b[0] === 0x47 && b[1] === 0x49) return "image/gif";
-  return "";
-}
-const ACEITOS = ["image/jpeg", "image/png", "image/webp", "image/gif"];
-
-async function baixarImagem(url) {
-  let ultimoErro;
-  for (let t = 0; t < 3; t++) {
-    try {
-      const r = await fetch(url, { referrerPolicy: "no-referrer" });
-      if (!r.ok) throw new Error(`imagem ${r.status}`);
-      let blob = await r.blob();
-      let tipo = ACEITOS.includes(blob.type) ? blob.type : tipoPorBytes(new Uint8Array(await blob.slice(0, 12).arrayBuffer()));
-      if (!tipo) {
-        // AVIF ou outro formato: converte para JPEG
-        const bmp = await createImageBitmap(blob);
-        const c = document.createElement("canvas");
-        c.width = bmp.width; c.height = bmp.height;
-        c.getContext("2d").drawImage(bmp, 0, 0);
-        blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.93));
-        tipo = "image/jpeg";
-      }
-      return new Blob([blob], { type: tipo });
-    } catch (e) { ultimoErro = e; await esperar(1500 * (t + 1)); }
-  }
-  throw ultimoErro;
-}
+const lerSync = C.lerSync, numeroDaUrl = C.numeroDaUrl, capitulosVisiveis = C.capitulosVisiveis;
+const abrirCapitulo = C.abrirCapitulo, coletarImagens = C.coletarImagens;
+const obraDaPagina = (doc = document) => normalizarObraComix(C.dadosObra(doc));
+const baixarImagem = async (u) => (await C.baixarImagem(u)).blob;
 
 async function enviarPagina(capituloId, ordem, blob) {
   for (let t = 0; t < 3; t++) {
@@ -281,6 +165,21 @@ function iniciar() {
     linkFinal();
   }
 
+  async function rodarZip(urls, { seguir = 0 } = {}) {
+    if (ocupado) return;
+    ocupado = true; parado = false;
+    conteudo.querySelectorAll("button.acao").forEach((b) => (b.disabled = true));
+    const btnParar = document.createElement("button");
+    btnParar.className = "b"; btnParar.textContent = "■ Parar";
+    btnParar.onclick = () => { parado = true; btnParar.disabled = true; logFixo("Parando…"); };
+    conteudo.append(btnParar);
+    try { await C.baixarZip(urls, { seguir, log, parar: () => parado, umPorCapitulo: !!$(".umpor")?.checked }); }
+    catch (e) { logFixo("✖ " + e.message); }
+    btnParar.remove();
+    ocupado = false;
+    conteudo.querySelectorAll("button.acao").forEach((b) => (b.disabled = false));
+  }
+
   if (ehObra && !ehCapitulo) {
     const obra = obraDaPagina();
     conteudo.innerHTML = `
@@ -290,7 +189,8 @@ function iniciar() {
       <div class="linha"><button class="b acao" data-a="todos">Marcar todos</button><button class="b acao" data-a="nenhum">Nenhum</button><button class="b acao" data-a="atualizar">Atualizar</button></div>
       <div class="lista"></div>
       <label class="sub"><input type="checkbox" class="subst"> substituir capítulos que já existem</label>
-      <div class="linha"><button class="b p1 acao" data-a="importar">Importar marcados</button></div>`;
+      <div class="linha"><button class="b p1 acao" data-a="importar">Importar marcados</button><button class="b acao" data-a="zip">⬇ Baixar marcados (ZIP)</button></div>
+      <label class="sub"><input type="checkbox" class="umpor"> um arquivo por capítulo (CBZ)</label>`;
     const lista = $(".lista");
     let caps = [];
     const desenhar = () => {
@@ -323,6 +223,11 @@ function iniciar() {
         catch (e) { return logFixo("✖ " + e.message); }
         rodarLista(escolhidos.map((c) => c.url), { substituir: $(".subst").checked });
       }
+      if (a === "zip") {
+        const escolhidos = caps.filter((c) => c.marcado).sort((x, y) => x.numero - y.numero);
+        if (!escolhidos.length) return logFixo("Marque pelo menos um capítulo.");
+        rodarZip(escolhidos.map((c) => c.url));
+      }
     };
   } else {
     const numero = sync.number ?? numeroDaUrl(location.href);
@@ -330,13 +235,23 @@ function iniciar() {
       <p class="sub"><b style="color:#fff">${String(sync.name || "").replace(/</g, "&lt;")}</b> · Capítulo ${numero}</p>
       <div class="linha"><button class="b p1 acao" data-a="este">Importar este capítulo</button></div>
       <div class="linha"><button class="b acao" data-a="seguir">Este + próximos</button><input type="number" class="qtd" min="1" max="500" value="10"><span class="sub">capítulos</span></div>
-      <label class="sub"><input type="checkbox" class="subst"> substituir se já existir</label>`;
+      <label class="sub"><input type="checkbox" class="subst"> substituir se já existir</label>
+      <div class="linha"><button class="b acao" data-a="zip1">⬇ ZIP deste</button><button class="b acao" data-a="zipn">⬇ ZIP este + próximos</button></div>
+      <label class="sub"><input type="checkbox" class="umpor"> um arquivo por capítulo (CBZ)</label>`;
     conteudo.onclick = (ev) => {
       const a = ev.target?.dataset?.a;
       if (!a || ocupado) return;
       const url = location.href.split("#")[0];
       if (a === "este") rodarLista([url], { substituir: $(".subst").checked });
       if (a === "seguir") rodarLista([url], { seguir: Math.max(1, Math.min(500, Number($(".qtd").value) || 1)), substituir: $(".subst").checked });
+      if (a === "zip1") rodarZip([url]);
+      if (a === "zipn") rodarZip([url], { seguir: Math.max(1, Math.min(500, Number($(".qtd").value) || 1)) });
     };
   }
+}
+
+if (window.__TDO_PAINEL) {
+  window.__TDO_PAINEL.mostrar();
+} else {
+  iniciar();
 }
