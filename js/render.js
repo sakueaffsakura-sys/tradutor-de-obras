@@ -169,7 +169,17 @@ export async function renderizar(img, baloes, opcoes = {}) {
       linhas = forma.linhas;
     } else {
       if (transformado) {
-        /* caixa do balão sem ajustes */
+        // caixa do balão, mas nunca menor que o texto original endireitado (a IA às vezes manda uma área fininha)
+        if (!b.livre && est.rotacao && !est.curva) {
+          // (a letra ocupa ~60% da altura da caixa no ajuste: folga para a tradução sair do tamanho do original)
+          const t = caixaEndireitada(caixaTexto(b, W, H), est.rotacao);
+          const tw = t.w * 1.15, th = t.h * 1.4;
+          if (w < tw || h < th) {
+            // área estreita demais: centra no texto original
+            w = Math.max(w, tw); h = Math.max(h, th);
+            x = t.x + t.w / 2 - w / 2; y = t.y + t.h / 2 - h / 2;
+          }
+        }
       } else if (geo?.liso && geo.fechado && !b.livre) {
         // não coube no formato: usa o retângulo de dentro do balão, nunca fora dele
         const ci = geo.caixaInterior, f = geo.forma?.folga || 4;

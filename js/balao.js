@@ -81,6 +81,142 @@ function fundoDoBalao(pode, sementes, w, h, r) {
   return F;
 }
 
+// Separa o balão de outro "corpo" ligado a ele só por uma ponte fina (contorno branco de um efeito sonoro
+// encostado em dois balões, traço da borda falhado). Corpo = parte do fundo a mais de r px da borda.
+// Fica: o corpo ligado ao texto deste balão + as partes finas que só encostam nele (folga estreita entre
+// a letra e a borda, pontas de espinho). Sai: o outro corpo e as pontes que levam até ele.
+function semPontes(F, sementes, cx, cy, w, h, r, centros = []) {
+  const n = w * h;
+  const D = distancia(F, w, h);
+  const E = new Uint8Array(n);
+  let tem = false;
+  for (let i = 0; i < n; i++) if (D[i] > r) { E[i] = 1; tem = true; }
+  if (!tem) return F;
+  // pedaços do corpo: os pequenos (espaços entre as letras) não contam como "outro corpo"
+  const comp = new Int32Array(n).fill(-1), tam = [], perto = [], borda = [], fila = new Int32Array(n);
+  let total = 0;
+  for (let s = 0; s < n; s++) {
+    if (!E[s] || comp[s] >= 0) continue;
+    const id = tam.length;
+    let ini2 = 0, fim = 0, md = Infinity, nb = false;
+    comp[s] = id; fila[fim++] = s;
+    while (ini2 < fim) {
+      const p = fila[ini2++], x = p % w, y = (p - x) / w;
+      const dd = (x - cx) ** 2 + (y - cy) ** 2; if (dd < md) md = dd;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) nb = true;
+      if (x > 0 && E[p - 1] && comp[p - 1] < 0) { comp[p - 1] = id; fila[fim++] = p - 1; }
+      if (x < w - 1 && E[p + 1] && comp[p + 1] < 0) { comp[p + 1] = id; fila[fim++] = p + 1; }
+      if (p >= w && E[p - w] && comp[p - w] < 0) { comp[p - w] = id; fila[fim++] = p - w; }
+      if (p < n - w && E[p + w] && comp[p + w] < 0) { comp[p + w] = id; fila[fim++] = p + w; }
+    }
+    tam.push(fim); perto.push(md); borda.push(nb); total += fim;
+  }
+  const maior = Math.max(...tam);
+  const grande = tam.map((t) => t >= Math.max(150, maior * 0.08));
+  // meu corpo: o grande com mais sementes; sem semente nele, o grande mais perto do centro do texto
+  const votos = new Map();
+  for (const s of sementes) if (E[s] && grande[comp[s]]) votos.set(comp[s], (votos.get(comp[s]) || 0) + 1);
+  let meu = -1, mv = 0;
+  for (const [k, v] of votos) if (v > mv) { mv = v; meu = k; }
+  if (meu < 0) { let md = Infinity; tam.forEach((t, k) => { if (grande[k] && perto[k] < md) { md = perto[k]; meu = k; } }); }
+  // só conta como outro corpo o que é de outro balão (tem o texto dele) ou o fundo da página (vai até a borda
+  // da janela enquanto o meu não vai) — um balão dividido pelas próprias linhas de texto continua inteiro
+  const deOutro = new Set();
+  for (const c of centros) {
+    // o centro do texto costuma cair numa letra: vale o pedaço de corpo mais perto dele
+    const x0 = c % w, y0 = (c - x0) / w;
+    let k = -1, md = Infinity;
+    for (let y = Math.max(0, y0 - 40); y <= Math.min(h - 1, y0 + 40); y++) for (let x = Math.max(0, x0 - 40); x <= Math.min(w - 1, x0 + 40); x++) {
+      const q = comp[y * w + x]; if (q < 0 || !grande[q]) continue;
+      const dd = (x - x0) ** 2 + (y - y0) ** 2; if (dd < md) { md = dd; k = q; }
+    }
+    if (k >= 0 && k !== meu) deOutro.add(k);
+  }
+  if (meu >= 0 && !borda[meu]) tam.forEach((t, k) => { if (k !== meu && grande[k] && borda[k]) deOutro.add(k); });
+  let outro = false;
+  const C = new Uint8Array(n);
+  const naoC = new Uint8Array(n), naoO = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const k = comp[i];
+    const ehOutro = deOutro.has(k);
+    C[i] = k >= 0 && k === meu ? 1 : 0;
+    naoC[i] = C[i] ? 0 : 1; naoO[i] = ehOutro ? 0 : 1;
+    if (ehOutro) outro = true;
+  }
+  if (!outro) return F;
+  const Dc = distancia(naoC, w, h), Do = distancia(naoO, w, h);
+  // 0 = fora, 1 = perto do meu corpo, 2 = perto do outro corpo, 3 = parte fina (ainda não decidida)
+  const rot = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (F[i]) rot[i] = Dc[i] <= r + 0.5 ? 1 : Do[i] <= r + 0.5 ? 2 : 3;
+  // partes finas: ficam com o corpo mais perto POR DENTRO delas (a ponte é dividida no meio do caminho)
+  const bfs = (alvo) => {
+    const dist = new Int32Array(n).fill(1 << 30), fila = new Int32Array(n);
+    let ini2 = 0, fim = 0;
+    for (let p = 0; p < n; p++) {
+      if (rot[p] !== 3) continue;
+      const x = p % w;
+      if ((x > 0 && rot[p - 1] === alvo) || (x < w - 1 && rot[p + 1] === alvo) || (p >= w && rot[p - w] === alvo) || (p < n - w && rot[p + w] === alvo)) { dist[p] = 1; fila[fim++] = p; }
+    }
+    while (ini2 < fim) {
+      const p = fila[ini2++], x = p % w, d = dist[p] + 1;
+      if (x > 0 && rot[p - 1] === 3 && dist[p - 1] > d) { dist[p - 1] = d; fila[fim++] = p - 1; }
+      if (x < w - 1 && rot[p + 1] === 3 && dist[p + 1] > d) { dist[p + 1] = d; fila[fim++] = p + 1; }
+      if (p >= w && rot[p - w] === 3 && dist[p - w] > d) { dist[p - w] = d; fila[fim++] = p - w; }
+      if (p < n - w && rot[p + w] === 3 && dist[p + w] > d) { dist[p + w] = d; fila[fim++] = p + w; }
+    }
+    return dist;
+  };
+  const dMeu = bfs(1), dOutro = bfs(2);
+  const G = new Uint8Array(n);
+  for (let i = 0; i < n; i++) G[i] = rot[i] === 1 || (rot[i] === 3 && dMeu[i] <= dOutro[i] && dMeu[i] < 1 << 30) ? 1 : 0;
+  // partes finas ligadas ao outro corpo (pontes): letra cercada por elas não é deste balão
+  const ponte = new Uint8Array(n), visto = new Uint8Array(n);
+  for (let s = 0; s < n; s++) {
+    if (rot[s] !== 3 || visto[s]) continue;
+    let ini2 = 0, fim = 0, liga = false;
+    visto[s] = 1; fila[fim++] = s;
+    while (ini2 < fim) {
+      const p = fila[ini2++], x = p % w;
+      for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p >= w ? p - w : -1, p < n - w ? p + w : -1]) {
+        if (q < 0) continue;
+        if (rot[q] === 2) liga = true;
+        else if (rot[q] === 3 && !visto[q]) { visto[q] = 1; fila[fim++] = q; }
+      }
+    }
+    if (liga) for (let k = 0; k < fim; k++) ponte[fila[k]] = 1;
+  }
+  // casco = envoltória convexa do meu corpo (o balão é quase sempre convexo): o pedaço dele escondido atrás do
+  // outro balão fica dentro; o que está do outro lado da borda dele (efeito sonoro, outro balão) fica fora
+  const pts = [];
+  for (let y = 0; y < h; y++) {
+    let a = -1, b = -1;
+    for (let x = 0; x < w; x++) if (rot[y * w + x] === 1) { if (a < 0) a = x; b = x; }
+    if (a >= 0) pts.push([a, y], [b, y]);
+  }
+  const casco = new Uint8Array(n);
+  if (pts.length >= 3) {
+    const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+    const lo = [], hi = [];
+    for (const p of pts) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+    for (let k = pts.length - 1; k >= 0; k--) { const p = pts[k]; while (hi.length >= 2 && cr(hi[hi.length - 2], hi[hi.length - 1], p) <= 0) hi.pop(); hi.push(p); }
+    const poli = lo.slice(0, -1).concat(hi.slice(0, -1));
+    for (let y = 0; y < h; y++) {
+      let xl = Infinity, xr = -Infinity;
+      for (let k = 0; k < poli.length; k++) {
+        const [x1, y1] = poli[k], [x2, y2] = poli[(k + 1) % poli.length];
+        if ((y < Math.min(y1, y2)) || (y > Math.max(y1, y2))) continue;
+        if (y1 === y2) { xl = Math.min(xl, x1, x2); xr = Math.max(xr, x1, x2); continue; }
+        const x = x1 + ((y - y1) * (x2 - x1)) / (y2 - y1);
+        xl = Math.min(xl, x); xr = Math.max(xr, x);
+      }
+      for (let x = Math.max(0, Math.ceil(xl + 2)); x <= Math.min(w - 1, Math.floor(xr - 2)); x++) casco[y * w + x] = 1;
+    }
+  }
+  G.ponte = ponte; G.perto = rot; G.casco = casco;
+  return G;
+}
+
 /**
  * txt e area em pixels {x,y,w,h}. Devolve null (não deu para analisar) ou:
  * { liso, fechado, cor, R, interior, buracos, caixaInterior, caixaTexto, forma }
@@ -145,6 +281,22 @@ function analisarJanela(ctx, W, H, txt, area, fator, outros) {
     if (b === 0) break;
   }
   if (!F) return base;
+  let Forig = F;
+  {
+    const centros = (outros || []).map((o) => {
+      const ox = Math.round(o.x - R.x + o.w / 2), oy = Math.round(o.y - R.y + o.h / 2);
+      return ox >= 0 && oy >= 0 && ox < w && oy < h ? oy * w + ox : -1;
+    }).filter((i) => i >= 0);
+    Forig = F;
+    const G = semPontes(F, sementes, cx, cy, w, h, 4, centros);
+    if (G !== F) {
+      let a = 0, b = 0;
+      for (let i = 0; i < n; i++) if (G[i]) a++;
+      for (let x = 0; x < w; x++) b += G[x] + G[(h - 1) * w + x];
+      for (let y = 0; y < h; y++) b += G[y * w] + G[y * w + w - 1];
+      if (a >= tc.w * tc.h * 0.35) { F = G; areaF = a; bordaF = b; }
+    }
+  }
   // fundo de verdade em volta das letras? (contorno branco de efeito sonoro é só uma faixa fina: aí é arte)
   {
     const D = distancia(F, w, h); // distância de cada pixel de fundo até a coisa mais perto que não é fundo
@@ -191,6 +343,65 @@ function analisarJanela(ctx, W, H, txt, area, fator, outros) {
       const x = i % w, y = (i - x) / w;
       if (x < ix0) ix0 = x; if (x > ix1) ix1 = x; if (y < iy0) iy0 = y; if (y > iy1) iy1 = y;
     }
+  }
+  // depois de cortar uma ponte: letra cercada só pela ponte (letra do efeito sonoro, cercada pelo contorno
+  // branco dele) não é deste balão — fica como está
+  if (F.ponte && nb) {
+    const ponte = F.ponte, fila = new Int32Array(n), visto = new Uint8Array(n);
+    for (let s = 0; s < n; s++) {
+      if (!buracos[s] || visto[s]) continue;
+      let ini2 = 0, fim = 0, bom = 0, ruim = 0;
+      visto[s] = 1; fila[fim++] = s;
+      while (ini2 < fim) {
+        const p = fila[ini2++], x = p % w;
+        for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p >= w ? p - w : -1, p < n - w ? p + w : -1]) {
+          if (q < 0) continue;
+          if (buracos[q]) { if (!visto[q]) { visto[q] = 1; fila[fim++] = q; } }
+          else if (F[q]) { if (ponte[q]) ruim++; else if (F.perto[q] === 1) bom++; }
+        }
+      }
+      let dentro = 0;
+      for (let k = 0; k < fim; k++) if (F.casco[fila[k]]) dentro++;
+      if (ruim > (bom + ruim) * 0.25 || dentro < fim * 0.5) for (let k = 0; k < fim; k++) { buracos[fila[k]] = 0; interior[fila[k]] = 0; nb--; }
+    }
+    if (nb) {
+      bx0 = w; by0 = h; bx1 = -1; by1 = -1;
+      for (let i = 0; i < n; i++) if (buracos[i]) { const x = i % w, y = (i - x) / w; if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
+    }
+  }
+  // pedaços de letra presos na borda de OUTRO balão que passa por cima do texto (só quando havia outro balão
+  // grudado): letra escura perto do meu fundo e longe do fundo do outro (a borda dele fica)
+  if (nb && Forig !== F) {
+    const outroB = new Uint8Array(n);
+    for (let i = 0; i < n; i++) outroB[i] = Forig[i] && !F[i] ? 0 : 1;
+    const Dow = distancia(outroB, w, h); // distância até o fundo do outro balão
+    const naoFm = new Uint8Array(n); // meu fundo sem as pontes (o contorno branco do efeito sonoro não conta)
+    for (let i = 0; i < n; i++) naoFm[i] = F[i] && !F.ponte[i] ? 0 : 1;
+    const Df = distancia(naoFm, w, h);   // distância até o meu fundo
+    const naoB = new Uint8Array(n);
+    for (let i = 0; i < n; i++) naoB[i] = buracos[i] ? 0 : 1;
+    const Db = distancia(naoB, w, h);
+    // borda em comum: traço com o meu fundo de um lado e o do outro balão do outro (o outro está por cima)
+    const naoSh = new Uint8Array(n);
+    for (let i = 0; i < n; i++) naoSh[i] = !F[i] && Df[i] <= 6 && Dow[i] <= 6 ? 0 : 1;
+    const Dsh = distancia(naoSh, w, h);
+    const mg = Math.max(12, Math.min(tc.w, tc.h) * 0.15);
+    const X0 = Math.min(tc.x, bx0) - mg, Y0 = Math.min(tc.y, by0) - mg;
+    const X1 = Math.max(tc.x + tc.w, bx1) + mg, Y1 = Math.max(tc.y + tc.h, by1) + mg;
+    for (let i = 0; i < n; i++) {
+      if (F[i] || buracos[i] || pode[i] || Df[i] > 6 || Dow[i] <= 5 || Db[i] > 40 || Dsh[i] > 20 || !F.casco[i]) continue;
+      const x = i % w, y = (i - x) / w;
+      if (x < X0 || x > X1 || y < Y0 || y > Y1 || x === 0 || y === 0 || x === w - 1 || y === h - 1 || !meuLado(i)) continue;
+      buracos[i] = 1; interior[i] = 1; nb++;
+      if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+      if (x < ix0) ix0 = x; if (x > ix1) ix1 = x; if (y < iy0) iy0 = y; if (y > iy1) iy1 = y;
+    }
+  }
+  // caixa do texto: só as letras de verdade (ilhas da cor do balão, como o miolo de um "O" isolado, não contam)
+  if (nb) {
+    let ax0 = w, ay0 = h, ax1 = -1, ay1 = -1;
+    for (let i = 0; i < n; i++) if (buracos[i] && !pode[i]) { const x = i % w, y = (i - x) / w; if (x < ax0) ax0 = x; if (x > ax1) ax1 = x; if (y < ay0) ay0 = y; if (y > ay1) ay1 = y; }
+    if (ax1 >= 0) { bx0 = ax0; by0 = ay0; bx1 = ax1; by1 = ay1; }
   }
   const fechado = bordaF === 0;
   const res = {
