@@ -87,14 +87,24 @@ async function coletarImagens(doc, aoAndar) {
   for (let i = 0; i < 60 && !doc.querySelector(".rpage-page"); i++) await esperar(500);
   const paginas = [...doc.querySelectorAll(".rpage-page")];
   if (!paginas.length) throw new Error("Não encontrei as páginas do capítulo (talvez precise abrir o capítulo uma vez).");
-  const urls = [];
+  const urls = new Array(paginas.length).fill(null);
+  const pegar = (p) => { const img = p.querySelector("img"); return img && (img.currentSrc || img.src) ? (img.currentSrc || img.src) : null; };
+  // 1ª passada: rola página por página para o leitor carregar
   for (let i = 0; i < paginas.length; i++) {
     const p = paginas[i];
     p.scrollIntoView({ block: "center" });
-    let img = p.querySelector("img");
-    for (let t = 0; t < 50 && !(img && (img.currentSrc || img.src)); t++) { await esperar(300); img = p.querySelector("img"); }
-    urls.push(img ? (img.currentSrc || img.src) : null);
+    await esperar(350);
+    for (let t = 0; t < 40 && !(urls[i] = pegar(p)); t++) await esperar(300);
     aoAndar?.(i + 1, paginas.length);
+  }
+  // 2ª e 3ª passadas: volta nas que faltaram, esperando mais
+  for (let volta = 0; volta < 2 && urls.some((u) => !u); volta++) {
+    for (let i = 0; i < paginas.length; i++) {
+      if (urls[i]) continue;
+      paginas[i].scrollIntoView({ block: "start" });
+      await esperar(1200);
+      for (let t = 0; t < 50 && !(urls[i] = pegar(paginas[i])); t++) await esperar(400);
+    }
   }
   if (doc === document) window.scrollTo(0, 0);
   const faltando = urls.filter((u) => !u).length;
