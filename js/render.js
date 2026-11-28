@@ -1,6 +1,6 @@
 // Monta a página final: apaga o texto original (limpeza), redesenha o fundo e escreve a tradução.
 import { FONTES, familiaCss, fonteDoBalao, carregarFontesUsadas } from "./fontes.js";
-import { limparTexto, analisarTexto } from "./limpeza.js";
+import { limparTexto, analisarTexto, preencherMascara } from "./limpeza.js";
 import { analisarBalao, limparBalao, encaixarNaForma } from "./balao.js";
 import { aplicarFonte, desenharLinhas, estilo, estimarRotacao, caixaEndireitada } from "./texto.js";
 
@@ -86,7 +86,41 @@ export async function carregarFontes(baloes = [], fontePadrao) {
   await carregarFontesUsadas(baloes, fontePadrao);
 }
 
-// opcoes: { maiusculas, fontePadrao, semTexto }
+// Retoques feitos à mão no editor (pinceladas em pixels): "apagar" (preenche com o que está em volta),
+// "pintar" (cor escolhida) e "original" (traz de volta a imagem original). img = imagem original.
+export function aplicarRetoques(ctx, img, W, H, lista = []) {
+  for (const t of lista) {
+    const pts = (t?.pts || []).filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+    if (!pts.length) continue;
+    const r = Math.max(1, Number(t.r) || 8);
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+    const R = { x: Math.max(0, Math.floor(Math.min(...xs) - r - 3)), y: Math.max(0, Math.floor(Math.min(...ys) - r - 3)) };
+    R.w = Math.min(W, Math.ceil(Math.max(...xs) + r + 3)) - R.x;
+    R.h = Math.min(H, Math.ceil(Math.max(...ys) + r + 3)) - R.y;
+    if (R.w < 1 || R.h < 1) continue;
+    const mc = document.createElement("canvas");
+    mc.width = R.w; mc.height = R.h;
+    const m = mc.getContext("2d", { willReadFrequently: true });
+    m.lineCap = "round"; m.lineJoin = "round"; m.lineWidth = r * 2; m.strokeStyle = "#fff"; m.fillStyle = "#fff";
+    if (pts.length === 1) { m.beginPath(); m.arc(pts[0][0] - R.x, pts[0][1] - R.y, r, 0, Math.PI * 2); m.fill(); }
+    else { m.beginPath(); pts.forEach(([x, y], k) => (k ? m.lineTo(x - R.x, y - R.y) : m.moveTo(x - R.x, y - R.y))); m.stroke(); }
+    if (t.tipo === "pintar" || t.tipo === "original") {
+      m.globalCompositeOperation = "source-in";
+      if (t.tipo === "pintar") { m.fillStyle = /^#[0-9a-f]{6}$/i.test(t.cor || "") ? t.cor : "#ffffff"; m.fillRect(0, 0, R.w, R.h); }
+      else m.drawImage(img, R.x, R.y, R.w, R.h, 0, 0, R.w, R.h);
+      ctx.drawImage(mc, R.x, R.y);
+    } else {
+      const md = m.getImageData(0, 0, R.w, R.h).data;
+      const mask = new Uint8Array(R.w * R.h);
+      for (let i = 0; i < mask.length; i++) mask[i] = md[i * 4 + 3] > 40 ? 1 : 0;
+      const dados = ctx.getImageData(R.x, R.y, R.w, R.h);
+      preencherMascara(dados.data, R.w, R.h, mask);
+      ctx.putImageData(dados, R.x, R.y);
+    }
+  }
+}
+
+// opcoes: { maiusculas, fontePadrao, semTexto, retoques (em pixels desta imagem) }
 export async function renderizar(img, baloes, opcoes = {}) {
   await carregarFontesUsadas(baloes, opcoes.fontePadrao);
   const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
@@ -139,6 +173,9 @@ export async function renderizar(img, baloes, opcoes = {}) {
     }
     return null;
   });
+
+  // 1b) retoques feitos à mão (depois da limpeza, antes do texto: o texto novo fica sempre por cima)
+  if (opcoes.retoques?.length) aplicarRetoques(ctx, img, W, H, opcoes.retoques);
 
   // 2) escreve as traduções
   ctx.textAlign = "center";

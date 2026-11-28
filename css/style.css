@@ -323,3 +323,23 @@ details.cartao[open] summary { margin-bottom: 10px; }
 .fila-lista .rodando { color: var(--amarelo); font-weight: 700; }
 .acoes-fila { display: flex; gap: 10px; flex: none; }
 .tarefa #tarefaGiro[hidden] { display: none; }
+
+/* modo manual no editor: ferramentas, pincéis, novo balão por toque, textos sem tradução */
+.ferramentas { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center; margin: 8px 0 4px; }
+.ferramentas .opcoes-pincel { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ferramentas .opcoes-pincel[hidden], .ferramentas [hidden] { display: none; }
+.ferramentas input[type="range"] { width: 110px; }
+.ferramentas input[type="color"] { width: 34px; height: 28px; padding: 0; border: 2px solid var(--borda); border-radius: 6px; background: none; }
+.editor-palco > .dica { margin: 0 0 8px; }
+.palco canvas.tinta { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.camada.modo-desenho { touch-action: none; cursor: crosshair; }
+.camada.modo-pincel .balao { pointer-events: none; opacity: 0.3; }
+.camada.modo-pincel .marca-texto { display: none; }
+.selecao { position: absolute; border: 2px dashed var(--amarelo); background: rgba(255, 210, 63, 0.15); pointer-events: none; }
+.marca-texto { position: absolute; border: 2px dashed #ff9800; background: rgba(255, 152, 0, 0.14); cursor: pointer; border-radius: 4px; }
+.marca-texto .x { position: absolute; right: -11px; top: -11px; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #111; background: #ff9800; color: #111; font: 700 11px/16px Inter, sans-serif; padding: 0; cursor: pointer; }
+.info-marcas { margin-top: 8px; font-size: 13px; color: #ffb74d; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center; text-align: center; }
+.info-marcas[hidden] { display: none; }
+.orig-campo { font-size: 12px; padding: 5px 8px; color: var(--suave); }
+.item-topo .mao { font-size: 13px; }
+.lista-baloes .vazio p { margin: 4px 0; }

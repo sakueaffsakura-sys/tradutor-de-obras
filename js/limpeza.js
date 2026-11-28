@@ -172,34 +172,65 @@ export function limparTexto(ctx, W, H, caixa) {
   if (parcela > 0.5) {
     for (let i = 0; i < n; i++) if (mask[i]) { d[i * 4] = cor[0]; d[i * 4 + 1] = cor[1]; d[i * 4 + 2] = cor[2]; d[i * 4 + 3] = 255; }
   } else {
-    // inpainting por difusão: preenche das bordas para dentro com a média dos vizinhos conhecidos
-    const conhecido = new Uint8Array(n);
-    for (let i = 0; i < n; i++) conhecido[i] = mask[i] ? 0 : 1;
-    let faltam = mask.reduce((s, v) => s + v, 0);
-    for (let volta = 0; volta < 400 && faltam > 0; volta++) {
-      const novos = [];
-      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        if (conhecido[i]) continue;
-        let r = 0, g = 0, b = 0, q = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          const yy = y + dy; if (yy < 0 || yy >= h) continue;
-          for (let dx = -1; dx <= 1; dx++) {
-            const xx = x + dx; if (xx < 0 || xx >= w || (!dx && !dy)) continue;
-            const j = yy * w + xx;
-            if (conhecido[j]) { r += d[j * 4]; g += d[j * 4 + 1]; b += d[j * 4 + 2]; q++; }
-          }
-        }
-        if (q) novos.push(i, r / q, g / q, b / q);
-      }
-      if (!novos.length) break;
-      for (let k = 0; k < novos.length; k += 4) {
-        const i = novos[k];
-        d[i * 4] = novos[k + 1]; d[i * 4 + 1] = novos[k + 2]; d[i * 4 + 2] = novos[k + 3]; d[i * 4 + 3] = 255;
-        conhecido[i] = 1; faltam--;
-      }
-    }
+    preencherMascara(d, w, h, mask);
   }
   ctx.putImageData(dados, R.x, R.y);
   return { fundo: cor, parcela, uniao: a.uniao, restos: a.restos, limpou: escolhidos.length, alturaLetra: a.alturaLetra };
+}
+
+/**
+ * "Inpainting" por difusão: preenche os pixels da máscara de fora para dentro, cada um com a média dos
+ * vizinhos já conhecidos (camada por camada). Usado na limpeza do texto sobre o desenho e no pincel "apagar".
+ * d = dados RGBA (alterados no lugar), mask[i] = 1 onde preencher.
+ */
+export function preencherMascara(d, w, h, mask) {
+  const n = w * h;
+  const conhecido = new Uint8Array(n), naFila = new Uint8Array(n);
+  for (let i = 0; i < n; i++) conhecido[i] = mask[i] ? 0 : 1;
+  const vizinhoConhecido = (i) => {
+    const x = i % w, y = (i - x) / w;
+    for (let dy = -1; dy <= 1; dy++) {
+      const yy = y + dy; if (yy < 0 || yy >= h) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx; if (xx < 0 || xx >= w || (!dx && !dy)) continue;
+        if (conhecido[yy * w + xx]) return true;
+      }
+    }
+    return false;
+  };
+  let frente = [];
+  for (let i = 0; i < n; i++) if (!conhecido[i] && vizinhoConhecido(i)) { frente.push(i); naFila[i] = 1; }
+  while (frente.length) {
+    const cores = new Float32Array(frente.length * 3);
+    frente.forEach((i, k) => {
+      const x = i % w, y = (i - x) / w;
+      let r = 0, g = 0, b = 0, q = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy; if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx; if (xx < 0 || xx >= w || (!dx && !dy)) continue;
+          const j = yy * w + xx;
+          if (conhecido[j]) { r += d[j * 4]; g += d[j * 4 + 1]; b += d[j * 4 + 2]; q++; }
+        }
+      }
+      cores[k * 3] = r / q; cores[k * 3 + 1] = g / q; cores[k * 3 + 2] = b / q;
+    });
+    const proxima = [];
+    frente.forEach((i, k) => {
+      d[i * 4] = cores[k * 3]; d[i * 4 + 1] = cores[k * 3 + 1]; d[i * 4 + 2] = cores[k * 3 + 2]; d[i * 4 + 3] = 255;
+      conhecido[i] = 1;
+    });
+    for (const i of frente) {
+      const x = i % w, y = (i - x) / w;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy; if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx; if (xx < 0 || xx >= w) continue;
+          const j = yy * w + xx;
+          if (!conhecido[j] && !naFila[j]) { naFila[j] = 1; proxima.push(j); }
+        }
+      }
+    }
+    frente = proxima;
+  }
 }

@@ -575,3 +575,6 @@ export function encaixarNaForma(ctx, texto, forma, fonte, escala = 1, minimo = 9
   }
   return null;
 }
+
+// usados pelo detector (balão no toque, textos sem tradução)
+export { fundoDoBalao, inundar, distancia, corDominante };

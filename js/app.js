@@ -4,6 +4,7 @@ import { renderizar, canvasParaBlob, refinarBaloes, modoLimpeza, fundosDosBaloes
 import { chaveRepintura, prepararRepintura, montarRemendo } from "./repintura.js";
 import { ALINHAMENTOS, CONTORNOS, CAMPOS_ESTILO, estimarRotacao } from "./texto.js";
 import { corteEntre, empilhar, dividirBaloes, precisaVizinhas, montarQuadro, recortarPagina, paraVizinha } from "./costura.js";
+import { balaoNoToque, blocosDeTexto, filtrarSemTraducao, textosSemTraducao, recorteEmVolta } from "./detector.js";
 import { opcoesFontes, fonteDoBalao, carregarFonte } from "./fontes.js";
 import { analisarArquivos, prepararImagem, obraDoHtml, normalizarObraComix, decodificar, bookmarklet } from "./importar.js";
 import "./comix-core.js"; // Zip e salvarArquivo (globalThis.TDOCore)
@@ -142,7 +143,7 @@ async function executarItemFila(item, tarefa) {
     const lista = paginas.filter((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (item.incluirRevisadas && p.status === "revisada"));
     r = await revisarLote(lista, obra, item.modelo, (f, t, e) => prog(f, t, e, "revisando"), { tarefa });
   } else {
-    const lista = paginas.filter((p) => item.refazer || !PRONTAS.includes(p.status));
+    const lista = paginas.filter((p) => (item.refazer ? !p.manual || item.incluirManuais : !PRONTAS.includes(p.status)));
     r = lista.length ? await traduzirLote(lista, obra, item.modelo, (f, t, e) => prog(f, t, e, "traduzindo"), { revisar: item.revisar, refazer: item.refazer, tarefa }) : { feitas: 0, erros: 0 };
   }
   // terminou o capítulo inteiro: manda só o capítulo para a obra que já está no Better Mangá
@@ -644,7 +645,7 @@ const PROPORCAO_LONGA = 2.3;
 async function traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar = true, sempreTrechos = false } = {}) {
   const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
   let r;
-  if (H / W <= PROPORCAO_LONGA && !sempreTrechos) r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
+  if (H / W <= PROPORCAO_LONGA && !sempreTrechos) r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo, ...(gravar ? {} : { so_ler: true }) });
   else {
     // trechos se sobrepõem bastante: balão alto cortado num trecho aparece inteiro no outro
     const alto = Math.round(W * 1.8), passo = Math.round(W * 1.1);
@@ -712,19 +713,34 @@ async function aprenderTermos(obra, termos) {
   obra.glossario = glossario;
 }
 
-async function traduzirESalvar(pagina, obra, modelo) {
+async function traduzirESalvar(pagina, obra, modelo, aoPasso) {
   const img = await carregarImagem(pagina.original_path);
-  let r;
-  try { r = await traduzirComIA(pagina, obra, modelo, img); }
-  catch (e) { URL.revokeObjectURL(img.src); throw e; }
-  // ajusta as caixas às letras reais da imagem (a IA erra as posições)
-  const baloes = refinarBaloes(img, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
+  let r, baloes, ignorados = pagina.ignorados || [];
+  try {
+    // o que foi feito à mão fica; com ele na página, o resultado da IA só vai para o banco no fim (junto)
+    const manuais = (pagina.baloes || []).filter((b) => b.manual);
+    r = await traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar: !manuais.length });
+    // ajusta as caixas às letras reais da imagem (a IA erra as posições)
+    baloes = juntarComManuais(manuais, refinarBaloes(img, (r.baloes || []).filter((b) => querTraduzir(b, obra))));
+    // texto que a IA esqueceu: o site acha sozinho e pede a tradução só daquele pedaço
+    const extra = await completarEsquecidos(pagina, obra, modelo, img, baloes, { ignorados, aoPasso });
+    baloes = inserirEmOrdem(baloes, extra.novos);
+    ignorados = [...ignorados, ...extra.ignorados].slice(-80);
+  } catch (e) { URL.revokeObjectURL(img.src); throw e; }
   let falhas = [];
   try {
     falhas = await repintarArte({ ...pagina, baloes }, obra, modelo, baloes, img);
   } catch (e) { falhas = [{ tipo: "repintura", descricao: e.message }]; }
-  const salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img, revisao: falhas.length ? { quando: new Date().toISOString(), corrigidos: [], pendentes: falhas } : undefined });
+  let salvo = await salvarImagemTraduzida({ ...pagina, baloes, ignorados }, obra, { img, revisao: falhas.length ? { quando: new Date().toISOString(), corrigidos: [], pendentes: falhas } : undefined });
   URL.revokeObjectURL(img.src);
+  // o que o site vê sozinho (texto que não coube, tradução igual ao original, termo do glossário...): marca ⚠
+  const locais = problemasLocais(salvo.relatorio, baloes, obra).filter((p) => p.tipo !== "arte");
+  if (locais.length) {
+    const revisao = { quando: new Date().toISOString(), corrigidos: [], pendentes: [...falhas, ...locais] };
+    checar(await sb.from("paginas").update({ status: "atencao", revisao }).eq("id", pagina.id));
+    Object.assign(pagina, { status: "atencao", revisao });
+  }
+  Object.assign(pagina, { ignorados });
   return { ...r, baloes, relatorio: salvo.relatorio, falhas };
 }
 
@@ -791,7 +807,7 @@ async function linhasVizinhas(pagina) {
   return { cima: rows.find((r) => r.ordem === pagina.ordem - 1) || null, baixo: rows.find((r) => r.ordem === pagina.ordem + 1) || null };
 }
 // Desenha a página; se algum balão continua na página vizinha, monta as duas juntas para ele sair inteiro.
-async function renderizarPagina(pagina, img, baloes, obra, maiusculas, vizinhas = null) {
+async function renderizarPagina(pagina, img, baloes, obra, maiusculas, vizinhas = null, retoques = null) {
   const prec = precisaVizinhas(baloes);
   let cima = null, baixo = null;
   if (prec.cima || prec.baixo) {
@@ -807,7 +823,13 @@ async function renderizarPagina(pagina, img, baloes, obra, maiusculas, vizinhas 
     baixo = prec.baixo ? v.baixo || null : null;
   }
   const q = montarQuadro(img, baloes, { cima, baixo });
-  const canvas = await renderizar(q.fonte, q.baloes, opcoesRender(obra, maiusculas));
+  // retoques ficam em % da página: passa para pixels do quadro montado (a página começa em q.topo)
+  const W = img.naturalWidth || img.width;
+  const ret = (retoques || pagina.retoques || []).map((t) => ({
+    ...t, r: ((Number(t.r) || 1) / 100) * W,
+    pts: (t.pts || []).map(([x, y]) => [(x / 100) * W, q.topo + (y / 100) * q.altura]),
+  }));
+  const canvas = await renderizar(q.fonte, q.baloes, { ...opcoesRender(obra, maiusculas), retoques: ret });
   return recortarPagina(canvas, q);
 }
 
@@ -860,6 +882,9 @@ async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, rev
   checar(await sb.storage.from(BUCKET).upload(path, blob, { upsert: true, contentType: fmt.tipo }));
   const dados = { traduzida_path: path, status: status || "salva", baloes: pagina.baloes, updated_at: new Date().toISOString() };
   if (revisao !== undefined) dados.revisao = revisao;
+  if (Array.isArray(pagina.retoques)) dados.retoques = pagina.retoques;
+  if (Array.isArray(pagina.ignorados)) dados.ignorados = pagina.ignorados;
+  if (typeof pagina.manual === "boolean") dados.manual = pagina.manual;
   checar(await sb.from("paginas").update(dados).eq("id", pagina.id));
   if (pagina.traduzida_path && pagina.traduzida_path !== path) {
     sb.storage.from(BUCKET).remove([pagina.traduzida_path]).catch(() => {});
@@ -870,11 +895,12 @@ async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, rev
 }
 
 // Problemas que o próprio site consegue ver, sem IA.
-function problemasLocais(relatorio, baloes) {
+function problemasLocais(relatorio, baloes, obra = null) {
   const lista = [];
   relatorio.forEach((r) => {
     const b = baloes[r.indice];
     if (!b) return;
+    for (const t of problemasDeTexto(b, obra)) lista.push({ balao: r.indice, tipo: "traducao", descricao: `Confira: ${t}.` });
     if (r.vazio && b.original) lista.push({ balao: r.indice, tipo: "vazio", descricao: "Balão sem tradução." });
     if (r.restos) lista.push({ balao: r.indice, tipo: "sobrou_original", descricao: "Pode ter sobrado texto original perto deste balão." });
     if (!r.coube) lista.push({ balao: r.indice, tipo: "layout", descricao: `O texto não coube no balão (fonte no mínimo: ${r.tamanho}px). Encurte o texto ou aumente a caixa.` });
@@ -902,12 +928,20 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
       fora.forEach((b) => descartarRemendo(b));
       corrigidos.push(...fora.map((b) => ({ tipo: "desnecessario", descricao: `“${b.original}” não precisa de tradução — voltou ao original.` })));
     }
+    // texto que ficou sem tradução (balão esquecido): o detector acha, a IA traduz só aquele pedaço
+    let ignorados = pagina.ignorados || [];
+    const extra = await completarEsquecidos(pagina, obra, modelo, img, baloes, { ignorados, limite: 5, aoPasso });
+    if (extra.novos.length) {
+      baloes = inserirEmOrdem(baloes, extra.novos);
+      corrigidos.push(...extra.novos.map((b) => ({ tipo: "faltando", descricao: `Texto que tinha ficado sem tradução foi traduzido: “${b.traducao}”.` })));
+    }
+    ignorados = [...ignorados, ...extra.ignorados].slice(-80);
     let falhas = [], salvo = null, r = null, aplicados = [];
     for (let rodada = 1; ; rodada++) {
       const nome = rodada > 1 ? ` (${rodada}ª rodada)` : "";
       falhas = await repintarArte(pagina, obra, modelo, baloes, img, { aoPasso: (t) => aoPasso?.(t + nome) });
       aoPasso?.("salvando" + nome);
-      salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+      salvo = await salvarImagemTraduzida({ ...pagina, baloes, ignorados }, obra, { img });
       // o que dá para ver sem IA: sobra de texto num balão liso -> amplia a área de limpeza
       let mudou = false;
       const fundos = fundosDosBaloes(img, baloes);
@@ -915,7 +949,7 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
         const b = baloes[x.indice];
         if (x.restos && b && modoLimpeza(b) === "auto" && fundos[x.indice] === "liso" && (b.ampliado || 0) < 3) { ampliarLimpeza(b); mudou = true; }
       }
-      if (mudou) salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+      if (mudou) salvo = await salvarImagemTraduzida({ ...pagina, baloes, ignorados }, obra, { img });
       if (rodada > RODADAS_REVISAO) break;
       aoPasso?.("IA revisando" + nome);
       r = await chamarIA("revisar", { pagina_id: pagina.id, modelo });
@@ -933,13 +967,13 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
       corrigidos.push(...aplicados);
       aoPasso?.("corrigindo" + nome);
     }
-    const locais = problemasLocais(salvo.relatorio, baloes);
+    const locais = problemasLocais(salvo.relatorio, baloes, obra);
     const daIA = (r?.problemas || []).filter((p) => !aplicados.includes(p));
     const pendentes = [...locais, ...falhas, ...daIA];
     const revisao = { quando: new Date().toISOString(), nota: r?.nota, modelo: r?.modelo, corrigidos, pendentes };
     const status = pendentes.length ? "atencao" : "revisada";
     checar(await sb.from("paginas").update({ status, revisao }).eq("id", pagina.id));
-    Object.assign(pagina, { baloes, status, revisao });
+    Object.assign(pagina, { baloes, status, revisao, ignorados });
     await sincronizarCostura(pagina, baloes, obra, img).catch(() => {});
     return { status, revisao };
   } finally {
@@ -963,6 +997,11 @@ function aplicarRevisao(r, baloes, fundos) {
   for (const p of r.problemas || []) {
     const b = p.balao != null ? baloes[p.balao] : null;
     if (!b || b._remover) continue;
+    if (b.manual && (p.tipo === "desnecessario" || p.tipo === "traducao" || p.tipo === "layout")) {
+      // feito à mão: a revisão só sugere (fica na lista para você conferir)
+      if (p.tipo === "traducao" && p.correcao) p.descricao = `${p.descricao || "Tradução"} — sugestão: “${p.correcao}”`;
+      continue;
+    }
     if (p.tipo === "desnecessario" && String(b.original || "").trim()) {
       if (!p.descricao) p.descricao = "Texto que não precisava de tradução voltou ao original.";
       b._remover = true; aplicados.push(p);
@@ -1009,6 +1048,110 @@ function ampliarLimpeza(b) {
   b.ampliado = (b.ampliado || 0) + 1;
 }
 
+// ---------- precisão: textos que ficaram sem tradução, conferências locais, trabalho feito à mão ----------
+// Letras de coreano, japonês ou chinês que sobraram na tradução.
+const OUTRA_ESCRITA = /[\u1100-\u11ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+const soLetras = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/\p{M}+/gu, "").replace(/[^\p{L}\p{N}]+/gu, "");
+
+// Glossário da obra em pares [original, tradução] (só letras, para comparar).
+const cacheGlossario = new Map();
+function paresGlossario(texto) {
+  if (!texto) return [];
+  if (!cacheGlossario.has(texto)) {
+    const pares = String(texto).split("\n").map((l) => l.split("=")).filter((p) => p.length === 2)
+      .map(([o, t]) => [soLetras(o), soLetras(t), t.trim()]).filter(([o, t]) => o.length >= 2 && t.length >= 2 && o !== t);
+    if (cacheGlossario.size > 20) cacheGlossario.clear();
+    cacheGlossario.set(texto, pares);
+  }
+  return cacheGlossario.get(texto);
+}
+
+// Problemas no texto que dá para ver sem IA.
+function problemasDeTexto(b, obra) {
+  const lista = [];
+  const t = String(b.traducao || "").trim(), o = String(b.original || "").trim();
+  if (!t) return lista;
+  if (o && soLetras(o).length >= 3 && soLetras(o) === soLetras(t) && !/^(\p{Lu}[\p{Ll}]+\s*)+$/u.test(o)) lista.push("a tradução está igual ao original");
+  if (OUTRA_ESCRITA.test(t) && !/corean|japon|chin/i.test(obra?.idioma_destino || "")) lista.push("sobrou letra do idioma original na tradução");
+  // nome/termo do glossário que aparece no original mas não na tradução
+  const lo = soLetras(o), lt = soLetras(t);
+  if (lo) for (const [go, gt, nome] of paresGlossario(obra?.glossario)) {
+    if (lo.includes(go) && !lt.includes(gt)) { lista.push(`o glossário pede “${nome}”`); break; }
+  }
+  return lista;
+}
+
+// Caixa do texto original (ou do balão) em %, para comparar balões.
+const caixaPct = (b) => (b.tw ? { x: b.tx, y: b.ty, w: b.tw, h: b.th } : { x: b.x, y: b.y, w: b.w, h: b.h });
+function sobreposicao(a, b) {
+  const p = caixaPct(a), q = caixaPct(b);
+  const ix = Math.max(0, Math.min(p.x + p.w, q.x + q.w) - Math.max(p.x, q.x));
+  const iy = Math.max(0, Math.min(p.y + p.h, q.y + q.h) - Math.max(p.y, q.y));
+  return (ix * iy) / Math.max(1e-6, Math.min(p.w * p.h, q.w * q.h));
+}
+// Põe cada balão novo na ordem de leitura (de cima para baixo) da lista.
+function inserirEmOrdem(lista, novos) {
+  const res = [...lista];
+  for (const n of novos) {
+    const y = n.ty ?? n.y;
+    let k = res.findIndex((b) => (b.ty ?? b.y) > y + 0.5);
+    if (k < 0) k = res.length;
+    res.splice(k, 0, n);
+  }
+  return res;
+}
+// Tradução nova da IA + balões feitos/ajustados à mão: os da mão ficam; os da IA em cima deles saem.
+function juntarComManuais(manuais, novos) {
+  if (!manuais.length) return novos;
+  return inserirEmOrdem(novos.filter((n) => !manuais.some((m) => sobreposicao(m, n) > 0.3)), manuais);
+}
+
+// Imagem (ou canvas) -> contexto 2D para ler os pixels.
+function contextoDe(img) {
+  const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+  if (img instanceof HTMLCanvasElement) return { ctx: img.getContext("2d", { willReadFrequently: true }), W, H };
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, W, H);
+  return { ctx, W, H };
+}
+const contextoDaPagina = (baloes) => baloes.filter((b) => b.traducao).map((b) => `- ${b.original || "?"} => ${b.traducao}`).join("\n").slice(-2500);
+
+// Pede à IA a tradução de um texto só (recorte em volta dele). caixa em pixels da imagem.
+async function traduzirRecorte(pagina, modelo, img, caixa, baloes, extra = {}) {
+  const rec = recorteEmVolta(img, caixa);
+  return await chamarIA("traduzir_balao", { pagina_id: pagina.id, modelo, imagem: rec.url, contexto: contextoDaPagina(baloes), ...extra });
+}
+
+// Depois da IA: o detector local procura letras que nenhum balão cobre (balão esquecido) e a IA traduz
+// só aquele recorte. O que a IA disser que não precisa de tradução vai para "ignorados" (não volta a ser
+// procurado). Devolve { novos (já ajustados às letras), ignorados }.
+async function completarEsquecidos(pagina, obra, modelo, img, baloes, { ignorados = [], bordas = false, limite = 6, aoPasso } = {}) {
+  let achados = [];
+  try {
+    const { ctx, W, H } = contextoDe(img);
+    achados = textosSemTraducao(ctx, W, H, baloes, ignorados, { bordas }).slice(0, limite);
+  } catch { return { novos: [], ignorados: [] }; }
+  const novos = [], ign = [];
+  for (let k = 0; k < achados.length; k++) {
+    const bl = achados[k];
+    aoPasso?.(`conferindo texto sem tradução ${k + 1}/${achados.length}`);
+    let r;
+    try { r = await traduzirRecorte(pagina, modelo, img, bl.px, baloes.concat(novos)); }
+    catch (e) { if (ERRO_FATAL.test(e.message || "")) throw e; continue; }
+    const marca = { ...bl.pct };
+    if (r.ignorar || !String(r.traducao || "").trim()) { ign.push({ ...marca, motivo: String(r.motivo || "").slice(0, 120), original: String(r.original || "").slice(0, 200) }); continue; }
+    const nb = { ...marca, tx: marca.x, ty: marca.y, tw: marca.w, th: marca.h, tipo: r.tipo || "fala", original: r.original || "", traducao: r.traducao, achado: true };
+    if (r.rotacao) nb.rotacao = r.rotacao;
+    if (!querTraduzir(nb, obra)) { ign.push({ ...marca, motivo: "tipo que a obra não traduz", original: nb.original }); continue; }
+    novos.push(nb);
+  }
+  // ajusta os novos às letras e ao balão (levando em conta os balões que já existem)
+  const ajustados = novos.length ? refinarBaloes(img, [...baloes, ...novos]).slice(baloes.length) : [];
+  return { novos: ajustados, ignorados: ign };
+}
+
 async function telaCapitulo(id) {
   tela(h("div", { class: "carregando" }, "Carregando…"));
   const cap = checar(await sb.from("capitulos").select("*, obras(*)").eq("id", id).single());
@@ -1017,6 +1160,10 @@ async function telaCapitulo(id) {
 
   const modelo = seletorModelo(config.modelo);
   const refazer = h("input", { type: "checkbox" });
+  // páginas feitas/ajustadas à mão ficam de fora do "refazer", a não ser que você marque
+  const incluirManuais = h("input", { type: "checkbox" });
+  const linhaManuais = h("label", { class: "inline check", hidden: true, title: "Páginas em que você mexeu no editor (✍️)" }, incluirManuais, "refazer também as feitas à mão ✍️");
+  refazer.onchange = () => (linhaManuais.hidden = !refazer.checked || !paginas.some((p) => p.manual));
   const btnTudo = h("button", { class: "btn primario" }, "Traduzir tudo e salvar");
   const progresso = h("div", { class: "progresso", hidden: true }, h("span", { class: "barra" }, h("i", {})), h("small", {}));
   const grade = h("div", { class: "grade-paginas" });
@@ -1025,7 +1172,7 @@ async function telaCapitulo(id) {
     h("a", { class: `pagina st-${p.status}`, href: `#/pagina/${p.id}`, title: p.erro || (p.revisao?.pendentes || []).map((x) => x.descricao).join("\n") },
       imgAssinada(p.traduzida_path || p.original_path),
       h("span", { class: "num" }, p.ordem),
-      h("span", { class: `status ${interrompida(p) ? "parou" : ""}` }, rotuloStatus(p)))));
+      h("span", { class: `status ${interrompida(p) ? "parou" : ""}` }, rotuloStatus(p), p.manual ? " ✍️" : ""))));
   desenhar();
 
   const revisarDepois = h("input", { type: "checkbox" });
@@ -1037,9 +1184,9 @@ async function telaCapitulo(id) {
   const enviarBM = h("input", { type: "checkbox", checked: !!obra.bettermanga_serie });
   const tituloFila = `${obra.titulo} — Cap. ${Number(cap.numero)}`;
   btnTudo.onclick = () => {
-    const pendentes = paginas.filter((p) => refazer.checked || !PRONTAS.includes(p.status));
-    if (!pendentes.length && !(enviarBM.checked && obra.bettermanga_serie)) return aviso("Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
-    adicionarFila({ tipo: "traduzir", capId: id, obraId: obra.id, titulo: tituloFila, modelo: modelo.value, revisar: revisarDepois.checked, refazer: refazer.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie });
+    const pendentes = paginas.filter((p) => (refazer.checked ? !p.manual || incluirManuais.checked : !PRONTAS.includes(p.status)));
+    if (!pendentes.length && !(enviarBM.checked && obra.bettermanga_serie)) return aviso(refazer.checked ? "Todas as páginas foram feitas à mão (✍️). Marque “refazer também as feitas à mão” para traduzir de novo." : "Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
+    adicionarFila({ tipo: "traduzir", capId: id, obraId: obra.id, titulo: tituloFila, modelo: modelo.value, revisar: revisarDepois.checked, refazer: refazer.checked, incluirManuais: incluirManuais.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie });
     mostrarNaFila();
   };
   btnRevisar.onclick = () => {
@@ -1077,6 +1224,13 @@ async function telaCapitulo(id) {
   };
 
   const areaExtra = h("div", {});
+  // tradução à mão: abre no editor a primeira página que ainda não está pronta (ou a primeira)
+  const btnMao = h("button", { class: "btn", title: "Abre o editor: você marca cada balão e escreve a tradução" }, "✍️ Traduzir à mão");
+  btnMao.onclick = () => {
+    const alvo = paginas.find((p) => !PRONTAS.includes(p.status)) || paginas[0];
+    if (!alvo) return aviso("Envie as páginas do capítulo primeiro.");
+    location.hash = `#/pagina/${alvo.id}`;
+  };
   const btnJson = h("button", { class: "btn" }, "{ } JSON dos links");
   btnJson.onclick = () => { areaExtra.replaceChildren(painelJsonCapitulo(cap, obra)); areaExtra.scrollIntoView({ behavior: "smooth" }); };
   const btnBM = h("a", { class: "btn", href: `#/obra/${obra.id}/enviar/${cap.id}` }, "🚀 Enviar ao Better Mangá");
@@ -1096,10 +1250,11 @@ async function telaCapitulo(id) {
     h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › ", h("a", { href: `#/obra/${obra.id}` }, obra.titulo), " › ", `Cap. ${Number(cap.numero)}`),
     h("div", { class: "cabecalho" },
       h("h1", {}, `Capítulo ${Number(cap.numero)}`, cap.titulo ? h("small", {}, " " + cap.titulo) : ""),
-      h("div", { class: "linha" }, btnJson, btnBM, h("a", { class: "btn", href: `#/ler/${id}` }, "📖 Ler"))),
+      h("div", { class: "linha" }, btnMao, btnJson, btnBM, h("a", { class: "btn", href: `#/ler/${id}` }, "📖 Ler"))),
     h("section", { class: "cartao barra-acoes" },
       h("label", { class: "inline" }, "Modelo", modelo),
       h("label", { class: "inline check" }, refazer, "refazer as já traduzidas"),
+      linhaManuais,
       h("label", { class: "inline check" }, revisarDepois, "revisar depois de traduzir"),
       obra.bettermanga_serie ? h("label", { class: "inline check", title: "A obra já está no Better Mangá: vai só este capítulo" }, enviarBM, "enviar ao Better Mangá quando terminar") : null,
       opcaoRepintar(),
@@ -1122,18 +1277,34 @@ async function telaPagina(id) {
   const idx = vizinhas.findIndex((v) => v.id === id);
   const ant = vizinhas[idx - 1], prox = vizinhas[idx + 1];
   const imgOriginal = await carregarImagem(pagina.original_path);
+  const W = imgOriginal.naturalWidth, H = imgOriginal.naturalHeight;
+  const P = (v, T) => Math.round((v / T) * 10000) / 100;
 
   let baloes = (pagina.baloes || []).map((b) => ({ ...b }));
+  let retoques = (pagina.retoques || []).map((t) => ({ ...t }));
+  let ignorados = (pagina.ignorados || []).map((t) => ({ ...t }));
   let selecionado = null, alterado = false, verOriginal = false, relatorio = [];
 
   const previa = h("canvas", { class: "previa" });
+  const tinta = h("canvas", { class: "tinta" }); // pincelada sendo feita (antes de ir para o desenho)
   const camada = h("div", { class: "camada" });
-  const palco = h("div", { class: "palco" }, previa, camada);
+  const palco = h("div", { class: "palco" }, previa, tinta, camada);
   const lista = h("div", { class: "lista-baloes" });
   const caixaRevisao = h("div", { class: "revisao" });
+  const infoMarcas = h("div", { class: "info-marcas", hidden: true });
   const maiusculas = h("input", { type: "checkbox" });
   const btnSalvar = h("button", { class: "btn sucesso" }, "💾 Salvar");
   const etiqueta = h("span", { class: `etiqueta st-${pagina.status}` }, STATUS[pagina.status] || pagina.status);
+
+  // imagem original para o detector e para medir a inclinação (lida uma vez)
+  let ctxOriginal = null;
+  const ctxDoOriginal = () => {
+    if (!ctxOriginal) {
+      const c = document.createElement("canvas"); c.width = W; c.height = H;
+      ctxOriginal = c.getContext("2d", { willReadFrequently: true }); ctxOriginal.drawImage(imgOriginal, 0, 0);
+    }
+    return ctxOriginal;
+  };
 
   // páginas vizinhas (só carregadas se algum balão estiver cortado entre páginas)
   let vizEditor = null;
@@ -1150,28 +1321,31 @@ async function telaPagina(id) {
     return vizEditor;
   }
 
-  // ----- desfazer / refazer -----
+  // ----- desfazer / refazer (balões, retoques e textos ignorados) -----
+  const estado = () => JSON.stringify({ b: baloes, r: retoques, i: ignorados });
   const pilhaDesfazer = [], pilhaRefazer = [];
-  let estavel = JSON.stringify(baloes), ultimaMudanca = 0, tFixar = null;
+  let estavel = estado(), ultimaMudanca = 0, tFixar = null;
   function marcar() {
     alterado = true; btnSalvar.classList.add("pulsar");
     const agora = Date.now();
     if (agora - ultimaMudanca > 600) { pilhaDesfazer.push(estavel); if (pilhaDesfazer.length > 80) pilhaDesfazer.shift(); pilhaRefazer.length = 0; }
     ultimaMudanca = agora;
     clearTimeout(tFixar);
-    tFixar = setTimeout(() => { estavel = JSON.stringify(baloes); atualizarHistorico(); }, 550);
+    tFixar = setTimeout(() => { estavel = estado(); atualizarHistorico(); }, 550);
     atualizarHistorico();
   }
-  function voltarPara(estado) {
-    baloes = JSON.parse(estado);
-    estavel = estado; ultimaMudanca = 0;
+  function voltarPara(e) {
+    const o = JSON.parse(e);
+    baloes = o.b || []; retoques = o.r || []; ignorados = o.i || [];
+    estavel = e; ultimaMudanca = 0;
     if (selecionado != null && selecionado >= baloes.length) selecionado = null;
+    abertos.clear();
     alterado = true; btnSalvar.classList.add("pulsar");
-    desenharCamada(); desenharLista(); agendar(0); atualizarHistorico();
+    desenharCamada(); desenharLista(); agendar(0); atualizarHistorico(); atualizarFerramentas();
   }
   function desfazer() {
     clearTimeout(tFixar);
-    const atual = JSON.stringify(baloes);
+    const atual = estado();
     let alvo = pilhaDesfazer.pop();
     while (alvo === atual && pilhaDesfazer.length) alvo = pilhaDesfazer.pop();
     if (alvo == null || alvo === atual) return aviso("Nada para desfazer.");
@@ -1181,12 +1355,12 @@ async function telaPagina(id) {
     clearTimeout(tFixar);
     const alvo = pilhaRefazer.pop();
     if (alvo == null) return aviso("Nada para refazer.");
-    pilhaDesfazer.push(JSON.stringify(baloes)); voltarPara(alvo);
+    pilhaDesfazer.push(estado()); voltarPara(alvo);
   }
   const btnDesfazer = h("button", { class: "btn", title: "Desfazer (Ctrl+Z)", onclick: () => desfazer() }, "↶");
   const btnRefazer = h("button", { class: "btn", title: "Refazer (Ctrl+Y)", onclick: () => refazer() }, "↷");
   function atualizarHistorico() {
-    btnDesfazer.disabled = !pilhaDesfazer.length && JSON.stringify(baloes) === estavel;
+    btnDesfazer.disabled = !pilhaDesfazer.length && estado() === estavel;
     btnRefazer.disabled = !pilhaRefazer.length;
   }
 
@@ -1194,40 +1368,89 @@ async function telaPagina(id) {
   let pedido = 0, timer = null;
   async function redesenhar() {
     const meu = ++pedido;
-    const c = verOriginal ? null : await renderizarPagina(pagina, imgOriginal, baloes, obra, maiusculas.checked, await vizinhasEditor());
+    const c = verOriginal ? null : await renderizarPagina(pagina, imgOriginal, baloes, obra, maiusculas.checked, await vizinhasEditor(), retoques);
     if (meu !== pedido) return;
-    const W = imgOriginal.naturalWidth, H = imgOriginal.naturalHeight;
     if (previa.width !== W || previa.height !== H) { previa.width = W; previa.height = H; }
     const ctx = previa.getContext("2d");
     if (c) { ctx.drawImage(c, 0, 0); relatorio = c.relatorio || []; }
     else ctx.drawImage(imgOriginal, 0, 0);
+    tinta.getContext("2d").clearRect(0, 0, tinta.width, tinta.height);
     marcarProblemas();
   }
   const agendar = (ms = 180) => { clearTimeout(timer); timer = setTimeout(redesenhar, ms); };
 
+  // o que conferir em cada balão (sem IA): sobra do original, texto que não coube, tradução suspeita
+  function motivos(i) {
+    const r = relatorio[i], b = baloes[i], l = [];
+    if (!b) return l;
+    if (r?.restos) l.push("pode ter sobrado texto original");
+    if (r && !r.coube) l.push(`o texto não coube (fonte ${r.tamanho}px)`);
+    if (!String(b.traducao || "").trim() && (String(b.original || "").trim() || b.manual)) l.push("sem tradução");
+    l.push(...problemasDeTexto(b, obra));
+    return l;
+  }
   function marcarProblemas() {
     camada.querySelectorAll(".balao").forEach((d, i) => {
-      const r = relatorio[i];
-      d.classList.toggle("problema", !!r && (!r.coube || r.restos > 0));
-      d.title = r ? [r.restos ? "pode ter sobrado texto original" : "", !r.coube ? "o texto não coube" : ""].filter(Boolean).join(" · ") : "";
+      const m = motivos(i);
+      d.classList.toggle("problema", m.length > 0);
+      d.title = m.join(" · ");
     });
     lista.querySelectorAll(".item").forEach((d, i) => {
-      const r = relatorio[i];
-      const aviso2 = d.querySelector(".aviso-item");
-      if (!aviso2) return;
-      aviso2.textContent = r ? [r.restos ? "⚠ pode ter sobrado texto original" : "", !r.coube ? `⚠ não coube (fonte ${r.tamanho}px)` : ""].filter(Boolean).join(" · ") : "";
+      const a = d.querySelector(".aviso-item");
+      if (a) a.textContent = motivos(i).map((t) => `⚠ ${t}`).join(" · ");
     });
   }
 
+  // ----- textos da página que nenhum balão cobre (caixas laranja) -----
+  let blocosPagina = null, marcas = [];
+  const btnIAMarcas = h("button", { class: "btn mini", type: "button" }, "✨ traduzir com IA");
+  function atualizarMarcas() {
+    try {
+      if (!blocosPagina) blocosPagina = blocosDeTexto(ctxDoOriginal(), W, H);
+      marcas = filtrarSemTraducao(blocosPagina, ctxDoOriginal(), W, H, baloes, ignorados, { bordas: true });
+    } catch { marcas = []; }
+    infoMarcas.hidden = !marcas.length;
+    infoMarcas.replaceChildren(...(marcas.length
+      ? [h("span", {}, `🔎 ${marcas.length} texto(s) sem tradução (caixa laranja): toque na caixa para traduzir você mesmo, no ✕ se não precisa, ou `), btnIAMarcas]
+      : []));
+  }
+  btnIAMarcas.onclick = async () => {
+    if (!marcas.length) return;
+    const fim = botaoCarregando(btnIAMarcas, "Traduzindo…");
+    try {
+      const extra = await completarEsquecidos(pagina, obra, modelo.value, imgOriginal, baloes, { ignorados, bordas: true, limite: 10, aoPasso: (t) => (btnIAMarcas.textContent = t + "…") });
+      baloes = inserirEmOrdem(baloes, extra.novos);
+      ignorados = [...ignorados, ...extra.ignorados].slice(-80);
+      abertos.clear();
+      marcar(); desenharCamada(); desenharLista(); agendar(0);
+      aviso(`${extra.novos.length} texto(s) traduzido(s)${extra.ignorados.length ? `, ${extra.ignorados.length} sem necessidade de tradução` : ""}. Confira e salve.`);
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
+  };
+
   // ----- caixas arrastáveis -----
   function desenharCamada() {
-    camada.replaceChildren(...baloes.map((b, i) => {
-      const div = h("div", { class: `balao ${selecionado === i ? "sel" : ""}` },
-        h("span", { class: "alca" }), h("span", { class: "giro", title: "Arraste para girar o texto" }), h("span", { class: "n" }, i + 1));
-      posicionar(div, b);
-      arrastar(div, b, i);
-      return div;
-    }));
+    atualizarMarcas();
+    camada.replaceChildren(
+      ...baloes.map((b, i) => {
+        const div = h("div", { class: `balao ${selecionado === i ? "sel" : ""}` },
+          h("span", { class: "alca" }), h("span", { class: "giro", title: "Arraste para girar o texto" }), h("span", { class: "n" }, i + 1));
+        posicionar(div, b);
+        arrastar(div, b, i);
+        return div;
+      }),
+      ...marcas.map((m) => {
+        const x = h("button", { class: "x", type: "button", title: "Não precisa de tradução (não marcar mais)" }, "✕");
+        const d = h("div", { class: "marca-texto", title: "Texto sem tradução: toque para criar o balão" }, x);
+        Object.assign(d.style, { left: m.pct.x + "%", top: m.pct.y + "%", width: m.pct.w + "%", height: m.pct.h + "%" });
+        d.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+        d.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (ev.target === x) { ignorados.push({ ...m.pct, motivo: "você marcou que não precisa", original: "" }); marcar(); desenharCamada(); return; }
+          criarBalao(m.px, m.px);
+        });
+        return d;
+      }));
     camada.hidden = verOriginal;
     marcarProblemas();
   }
@@ -1241,6 +1464,7 @@ async function telaPagina(id) {
   function arrastar(div, b, i) {
     div.addEventListener("pointerdown", (ev) => {
       ev.preventDefault();
+      ev.stopPropagation();
       selecionar(i);
       const redim = ev.target.classList.contains("alca");
       const girar = ev.target.classList.contains("giro");
@@ -1266,6 +1490,7 @@ async function telaPagina(id) {
         else { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = Math.max(0, Math.min(100 - b.h, b0.y + dy)); }
         posicionar(div, b);
         b.livre = true; // posição escolhida por você: o texto fica nesta caixa, sem seguir o formato do balão
+        b.manual = true;
         marcar(); agendar(250);
       };
       const soltar = () => { div.removeEventListener("pointermove", mover); div.removeEventListener("pointerup", soltar); agendar(0); };
@@ -1279,10 +1504,157 @@ async function telaPagina(id) {
     camada.querySelectorAll(".balao").forEach((d, j) => d.classList.toggle("sel", j === i));
     lista.querySelectorAll(".item").forEach((d, j) => d.classList.toggle("sel", j === i));
   }
+  function focarItem(i, escrever = false) {
+    const it = lista.children[i];
+    if (!it) return;
+    it.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (escrever) setTimeout(() => it.querySelector("textarea")?.focus(), 300);
+  }
+
+  // ----- ferramentas: mover, novo balão (toque/arraste), pincéis de retoque -----
+  const FERRAMENTAS = {
+    mover: ["✋", "Mover", "Arraste a caixa para mover o texto; puxe o canto amarelo para mudar o tamanho e a bolinha de cima para girar. Vermelho = algo para conferir; laranja = texto sem tradução."],
+    balao: ["＋", "Balão", "Toque dentro de um balão para escrever a tradução dele. Texto fora de balão (sobre o desenho): arraste o dedo por cima do texto todo."],
+    apagar: ["🧽", "Apagar", "Passe o dedo onde sobrou letra ou mancha: o site preenche com o que está em volta."],
+    pintar: ["🖌", "Pintar", "Pinta com a cor escolhida. 💧 pega a cor de um ponto da página."],
+    original: ["↩", "Original", "Passe o dedo onde algo foi apagado sem querer: volta a imagem original naquele lugar."],
+  };
+  let ferramenta = "mover", corPincel = "#ffffff", raioPincel = 1.2; // raio em % da largura da página
+  const botoesFerr = {};
+  const dica = h("p", { class: "dica" });
+  const tamPincel = h("input", { type: "range", min: 0.3, max: 6, step: 0.1, value: raioPincel, title: "Tamanho do pincel" });
+  tamPincel.oninput = () => (raioPincel = Number(tamPincel.value));
+  const corInput = h("input", { type: "color", value: corPincel, title: "Cor do pincel" });
+  corInput.oninput = () => (corPincel = corInput.value);
+  const btnConta = h("button", { class: "btn mini", type: "button", title: "Pegar a cor de um ponto da página" }, "💧");
+  const btnLimparRet = h("button", { class: "link perigo", type: "button" }, "tirar retoques");
+  btnLimparRet.onclick = () => {
+    if (!retoques.length) return aviso("Nenhum retoque nesta página.");
+    if (!confirm(`Tirar os ${retoques.length} retoque(s) desta página?`)) return;
+    retoques = []; marcar(); agendar(0); atualizarFerramentas();
+  };
+  const opcoesPincel = h("span", { class: "opcoes-pincel" }, h("label", { class: "check" }, "tamanho", tamPincel), corInput, btnConta, btnLimparRet);
+  const barraFerr = h("div", { class: "ferramentas" },
+    ...Object.entries(FERRAMENTAS).map(([k, [ico, nome]]) => (botoesFerr[k] = h("button", { class: "btn mini", type: "button", onclick: () => escolherFerramenta(k) }, `${ico} ${nome}`))),
+    opcoesPincel);
+  btnConta.onclick = () => escolherFerramenta("conta-gotas");
+  function atualizarFerramentas() {
+    for (const [k, b] of Object.entries(botoesFerr)) b.classList.toggle("ativo", k === ferramenta || (ferramenta === "conta-gotas" && k === "pintar"));
+    const pincel = ["apagar", "pintar", "original", "conta-gotas"].includes(ferramenta);
+    camada.classList.toggle("modo-desenho", ferramenta !== "mover");
+    camada.classList.toggle("modo-pincel", pincel);
+    opcoesPincel.hidden = !pincel;
+    corInput.hidden = btnConta.hidden = !(ferramenta === "pintar" || ferramenta === "conta-gotas");
+    btnLimparRet.textContent = retoques.length ? `tirar retoques (${retoques.length})` : "tirar retoques";
+    dica.textContent = ferramenta === "conta-gotas" ? "Toque no ponto da página que tem a cor que você quer." : FERRAMENTAS[ferramenta][2];
+  }
+  function escolherFerramenta(f) {
+    ferramenta = f;
+    if (verOriginal && f !== "mover") { verOriginal = false; btnVer.textContent = "👁 Original"; camada.hidden = false; redesenhar(); }
+    atualizarFerramentas();
+  }
+
+  // novo balão: no balão tocado (o site acha o formato e as letras) ou na área arrastada
+  function criarNoToque(x, y) {
+    const px = P(x, W), py = P(y, H);
+    const ja = baloes.findIndex((b) => [caixaPct(b), { x: b.x, y: b.y, w: b.w, h: b.h }].some((k) => px >= k.x && px <= k.x + k.w && py >= k.y && py <= k.y + k.h));
+    if (ja >= 0) {
+      selecionar(ja); focarItem(ja);
+      return aviso(`Esse lugar já tem tradução (balão ${ja + 1}). Para marcar outro texto aqui, arraste o dedo por cima dele.`);
+    }
+    const ctx = ctxDoOriginal();
+    const r = balaoNoToque(ctx, W, H, x, y);
+    if (r?.texto) return criarBalao(r.texto, r.area);
+    // fora de balão liso (texto sobre o desenho ou no fundo da página): as letras mais perto do toque
+    const perto = blocosDeTexto(ctx, W, H, { x: x - 240, y: y - 240, w: 480, h: 480 })
+      .map((bl) => ({ bl, d: Math.hypot(Math.max(bl.x - x, 0, x - (bl.x + bl.w)), Math.max(bl.y - y, 0, y - (bl.y + bl.h))) }))
+      .filter((o) => o.d <= 40).sort((a, b) => a.d - b.d)[0]?.bl;
+    if (perto) return criarBalao(perto, perto);
+    if (r) return criarBalao(null, r.area); // balão vazio: o texto vai dentro dele
+    aviso("Não achei balão nem texto aqui. Arraste o dedo por cima do texto para marcar a área.", "erro");
+  }
+  function criarBalao(t, a) {
+    let b = { x: P(a.x, W), y: P(a.y, H), w: P(a.w, W), h: P(a.h, H), tipo: "fala", original: "", traducao: "", manual: true };
+    if (t) {
+      Object.assign(b, { tx: P(t.x, W), ty: P(t.y, H), tw: P(t.w, W), th: P(t.h, H) });
+      // ajusta às letras e ao formato do balão, como na tradução automática
+      try { b = { ...refinarBaloes(imgOriginal, [...baloes, b]).at(-1), manual: true }; } catch { /* fica a caixa marcada */ }
+    } else b.limpeza = "nenhuma"; // balão vazio: nada para apagar
+    const pos = inserirEmOrdem(baloes, [b]).indexOf(b);
+    baloes.splice(pos, 0, b);
+    abertos.clear();
+    selecionado = pos; marcar(); desenharCamada(); desenharLista(); agendar(0);
+    focarItem(pos, true);
+    aviso(t ? "Balão criado: escreva a tradução (ou ✨ IA para traduzir só ele)." : "Balão vazio: escreva o texto que vai nele.");
+  }
+
+  let selecaoEl = null;
+  camada.addEventListener("pointerdown", (ev) => {
+    if (ferramenta === "mover" || verOriginal) return;
+    if (ev.target.closest(".balao") || ev.target.closest(".marca-texto")) return; // caixas continuam arrastáveis
+    ev.preventDefault();
+    const rect = camada.getBoundingClientRect();
+    const paraImg = (e) => [Math.max(0, Math.min(W - 1, ((e.clientX - rect.left) / rect.width) * W)), Math.max(0, Math.min(H - 1, ((e.clientY - rect.top) / rect.height) * H))];
+    const [x0, y0] = paraImg(ev);
+    try { camada.setPointerCapture(ev.pointerId); } catch { /* sem captura */ }
+    const fimDoGesto = (mover, soltar) => {
+      camada.addEventListener("pointermove", mover);
+      const acabar = (e) => {
+        camada.removeEventListener("pointermove", mover); camada.removeEventListener("pointerup", acabar); camada.removeEventListener("pointercancel", acabar);
+        soltar(e);
+      };
+      camada.addEventListener("pointerup", acabar); camada.addEventListener("pointercancel", acabar);
+    };
+    if (ferramenta === "conta-gotas") {
+      const d = previa.getContext("2d").getImageData(Math.floor(x0), Math.floor(y0), 1, 1).data;
+      corPincel = "#" + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, "0")).join("");
+      corInput.value = corPincel;
+      escolherFerramenta("pintar");
+      return aviso(`Cor escolhida: ${corPincel}`);
+    }
+    if (ferramenta === "balao") {
+      let x1 = x0, y1 = y0, moveu = false;
+      fimDoGesto((e) => {
+        [x1, y1] = paraImg(e);
+        if (!moveu && Math.hypot(((x1 - x0) / W) * rect.width, ((y1 - y0) / H) * rect.height) > 10) moveu = true;
+        if (!moveu) return;
+        if (!selecaoEl) { selecaoEl = h("div", { class: "selecao" }); camada.append(selecaoEl); }
+        Object.assign(selecaoEl.style, { left: P(Math.min(x0, x1), W) + "%", top: P(Math.min(y0, y1), H) + "%", width: P(Math.abs(x1 - x0), W) + "%", height: P(Math.abs(y1 - y0), H) + "%" });
+      }, () => {
+        selecaoEl?.remove(); selecaoEl = null;
+        if (!moveu) return criarNoToque(x0, y0);
+        const r = { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
+        if (r.w < 6 || r.h < 6) return aviso("Área pequena demais: arraste por cima do texto inteiro.", "erro");
+        criarBalao(r, r);
+      });
+      return;
+    }
+    // pincéis: a pincelada aparece na hora por cima; ao soltar vai para o desenho de verdade
+    const pts = [[x0, y0]];
+    const rPx = (raioPincel / 100) * W;
+    const dpr = window.devicePixelRatio || 1;
+    tinta.width = Math.round(rect.width * dpr); tinta.height = Math.round(rect.height * dpr);
+    const g = tinta.getContext("2d");
+    const esc = (rect.width / W) * dpr;
+    g.lineCap = "round"; g.lineJoin = "round"; g.lineWidth = rPx * 2 * esc;
+    g.strokeStyle = g.fillStyle = ferramenta === "pintar" ? corPincel : ferramenta === "apagar" ? "rgba(255,90,90,0.55)" : "rgba(90,170,255,0.55)";
+    g.beginPath(); g.arc(x0 * esc, y0 * esc, rPx * esc, 0, Math.PI * 2); g.fill();
+    fimDoGesto((e) => {
+      const [x, y] = paraImg(e);
+      const [ax, ay] = pts[pts.length - 1];
+      if (Math.hypot(x - ax, y - ay) < Math.max(1, rPx * 0.25)) return;
+      g.beginPath(); g.moveTo(ax * esc, ay * esc); g.lineTo(x * esc, y * esc); g.stroke();
+      pts.push([x, y]);
+    }, () => {
+      const novo = { tipo: ferramenta, r: Math.round(raioPincel * 100) / 100, pts: pts.map(([x, y]) => [P(x, W), P(y, H)]) };
+      if (ferramenta === "pintar") novo.cor = corPincel;
+      retoques.push(novo);
+      marcar(); atualizarFerramentas(); agendar(0);
+    });
+  });
 
   // ----- estilo do texto (por balão) -----
   const abertos = new Set();
-  let ctxOriginal = null;
   function resumoEstilo(b) {
     const p = [];
     if (b.rotacao) p.push(`${b.rotacao}°`);
@@ -1295,6 +1667,7 @@ async function telaPagina(id) {
     return p.length ? h("small", { class: "resumo" }, ` · ${p.join(", ")}`) : "";
   }
   const mudou = (i, redesenharCaixa = false) => {
+    if (baloes[i]) baloes[i].manual = true;
     marcar(); agendar();
     if (redesenharCaixa) { const d = camada.children[i]; if (d) posicionar(d, baloes[i]); }
     const it = lista.children[i]?.querySelector("summary");
@@ -1334,13 +1707,8 @@ async function telaPagina(id) {
     const passos = h("div", { class: "grupo-botoes" },
       ...[-15, -5, 5, 15].map((d) => h("button", { type: "button", class: "btn mini", onclick: () => { const v = Math.max(-180, Math.min(180, (b.rotacao || 0) + d)); b.rotacao = v || null; b.giro_ajustado = true; giro.valor(v); mudou(i, true); } }, `${d > 0 ? "+" : ""}${d}°`)),
       h("button", { type: "button", class: "btn mini", title: "Mede a inclinação do texto original", onclick: () => {
-        if (!b.original) return aviso("Esse balão não tem texto original para medir.");
-        if (!ctxOriginal) {
-          const c = document.createElement("canvas"); c.width = imgOriginal.naturalWidth; c.height = imgOriginal.naturalHeight;
-          ctxOriginal = c.getContext("2d", { willReadFrequently: true }); ctxOriginal.drawImage(imgOriginal, 0, 0);
-        }
-        const W = imgOriginal.naturalWidth, H = imgOriginal.naturalHeight;
-        const r = estimarRotacao(ctxOriginal, W, H, { x: ((b.tx ?? b.x) / 100) * W, y: ((b.ty ?? b.y) / 100) * H, w: ((b.tw || b.w) / 100) * W, h: ((b.th || b.h) / 100) * H });
+        if (!b.original && !b.tw) return aviso("Esse balão não tem texto original para medir.");
+        const r = estimarRotacao(ctxDoOriginal(), W, H, { x: ((b.tx ?? b.x) / 100) * W, y: ((b.ty ?? b.y) / 100) * H, w: ((b.tw || b.w) / 100) * W, h: ((b.th || b.h) / 100) * H });
         if (!r) return aviso("Não consegui medir a inclinação desse texto.");
         const v = Math.abs(r.angulo) < 2 ? 0 : r.angulo;
         b.rotacao = v || null; b.giro_ajustado = true; giro.valor(v); mudou(i, true);
@@ -1389,14 +1757,34 @@ async function telaPagina(id) {
 
   function removerBalao(i) {
     descartarRemendo(baloes[i]);
-    baloes.splice(i, 1); selecionado = null; marcar(); desenharCamada(); desenharLista(); agendar(0);
+    baloes.splice(i, 1); selecionado = null; abertos.clear(); marcar(); desenharCamada(); desenharLista(); agendar(0);
   }
   function duplicarBalao(i) {
     const c = JSON.parse(JSON.stringify(baloes[i]));
     delete c.repintura;
-    Object.assign(c, { x: Math.min(100 - c.w, c.x + 2), y: Math.min(100 - c.h, c.y + 2), limpeza: "nenhuma", original: "", livre: true });
+    Object.assign(c, { x: Math.min(100 - c.w, c.x + 2), y: Math.min(100 - c.h, c.y + 2), limpeza: "nenhuma", original: "", livre: true, manual: true });
     baloes.splice(i + 1, 0, c);
+    abertos.clear();
     selecionado = i + 1; marcar(); desenharCamada(); desenharLista(); agendar(0);
+  }
+
+  // IA só neste balão: lê o recorte em volta dele e traduz
+  async function traduzirSoEste(i, btn) {
+    const b = baloes[i];
+    if (!b) return;
+    const c = caixaPct(b);
+    const caixa = { x: (c.x / 100) * W, y: (c.y / 100) * H, w: (c.w / 100) * W, h: (c.h / 100) * H };
+    const fim = botaoCarregando(btn, "lendo…");
+    try {
+      const r = await traduzirRecorte(pagina, modelo.value, imgOriginal, caixa, baloes.filter((x) => x !== b), { manual: true });
+      if (r.ignorar) aviso(`A IA acha que esse texto não precisa de tradução (${r.motivo || "sem motivo"}). Se precisar, escreva você mesmo.`, "erro");
+      else if (!String(b.traducao || "").trim() || b.traducao === r.traducao || confirm(`Trocar a tradução atual por:\n“${r.traducao}”?`)) {
+        b.original = r.original || b.original; b.traducao = r.traducao; if (r.tipo) b.tipo = r.tipo; b.manual = true;
+        marcar(); desenharLista(); agendar(0);
+        aviso("Balão traduzido pela IA. Confira e salve.");
+      }
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
   }
 
   // atalhos: Ctrl+Z / Ctrl+Y, Delete, setas movem (Shift = mais), [ ] giram
@@ -1411,12 +1799,12 @@ async function telaPagina(id) {
     const mover = { ArrowLeft: [-passo, 0], ArrowRight: [passo, 0], ArrowUp: [0, -passo], ArrowDown: [0, passo] }[ev.key];
     if (mover) {
       ev.preventDefault();
-      b.x = Math.max(0, Math.min(100 - b.w, b.x + mover[0])); b.y = Math.max(0, Math.min(100 - b.h, b.y + mover[1])); b.livre = true;
+      b.x = Math.max(0, Math.min(100 - b.w, b.x + mover[0])); b.y = Math.max(0, Math.min(100 - b.h, b.y + mover[1])); b.livre = true; b.manual = true;
       posicionar(camada.children[selecionado], b); marcar(); agendar(200);
     } else if (ev.key === "[" || ev.key === "]") {
       ev.preventDefault();
       b.rotacao = Math.max(-180, Math.min(180, (b.rotacao || 0) + (ev.key === "]" ? 1 : -1) * (ev.shiftKey ? 15 : 1))) || null;
-      b.giro_ajustado = true;
+      b.giro_ajustado = true; b.manual = true;
       posicionar(camada.children[selecionado], b); lista.children[selecionado]?.querySelector(".campo-giro")?.valor(b.rotacao || 0); marcar(); agendar(200);
     } else if (ev.key === "Delete") { ev.preventDefault(); removerBalao(selecionado); }
   };
@@ -1425,30 +1813,37 @@ async function telaPagina(id) {
   // ----- lista de balões -----
   function desenharLista() {
     if (!baloes.length) {
-      lista.replaceChildren(h("p", { class: "vazio" }, pagina.status === "erro" ? `Erro: ${pagina.erro}` : "Ainda sem tradução. Toque em “Traduzir com IA”."));
+      lista.replaceChildren(h("div", { class: "vazio" },
+        pagina.status === "erro" ? h("p", {}, `Erro: ${pagina.erro}`) : null,
+        h("p", {}, "Ainda sem tradução."),
+        h("p", {}, "Toque em “✨ Traduzir com IA”, ou faça à mão: escolha “＋ Balão” em cima da imagem e toque no balão que quer traduzir.")));
       return;
     }
     lista.replaceChildren(...baloes.map((b, i) => {
-      const area = h("textarea", { rows: 2 }, b.traducao);
-      area.oninput = () => { b.traducao = area.value; marcar(); agendar(); };
+      const area = h("textarea", { rows: 2, placeholder: "Escreva a tradução aqui" }, b.traducao);
+      area.oninput = () => { b.traducao = area.value; b.manual = true; marcar(); agendar(); };
+      const orig = h("input", { class: "orig-campo", value: b.original || "", placeholder: "texto original (opcional)", title: "Texto original (ajuda a revisão e o glossário)" });
+      orig.oninput = () => { b.original = orig.value; b.manual = true; marcar(); };
       const tipo = h("select", {}, TIPOS_BALAO.map((t) => h("option", { value: t, selected: (b.tipo || "fala") === t }, t)));
-      tipo.onchange = () => { b.tipo = tipo.value; marcar(); agendar(0); };
+      tipo.onchange = () => { b.tipo = tipo.value; b.manual = true; marcar(); agendar(0); };
       const limpeza = h("select", {}, Object.entries(MODOS_LIMPEZA).map(([v, t]) => h("option", { value: v, selected: modoLimpeza(b) === v }, t)));
-      limpeza.onchange = () => { b.limpeza = limpeza.value; marcar(); agendar(0); };
+      limpeza.onchange = () => { b.limpeza = limpeza.value; b.manual = true; marcar(); agendar(0); };
       const fonte = seletorFonte(b.fonte || "", `Fonte padrão (${fonteDoBalao({ ...b, fonte: null }, obra.fonte).replace("TDO ", "")})`);
-      fonte.aoMudar(() => { b.fonte = fonte.valor() || null; marcar(); agendar(0); });
+      fonte.aoMudar(() => { b.fonte = fonte.valor() || null; b.manual = true; marcar(); agendar(0); });
       const escala = h("input", { type: "range", min: 0.5, max: 1.8, step: 0.05, value: b.escala || 1 });
-      escala.oninput = () => { b.escala = Number(escala.value); marcar(); agendar(); };
+      escala.oninput = () => { b.escala = Number(escala.value); b.manual = true; marcar(); agendar(); };
       const del = h("button", { class: "link perigo", type: "button", title: "Remover (Delete)" }, "remover");
       del.onclick = () => removerBalao(i);
       const dup = h("button", { class: "link", type: "button", title: "Duplicar" }, "duplicar");
       dup.onclick = (ev) => { ev.stopPropagation(); duplicarBalao(i); };
+      const ia = h("button", { class: "link", type: "button", title: "A IA lê e traduz só este balão" }, "✨ IA");
+      ia.onclick = (ev) => { ev.stopPropagation(); traduzirSoEste(i, ia); };
       const estiloAberto = abertos.has(i);
       const det = h("details", { class: "estilo", open: estiloAberto }, h("summary", {}, "🎨 Estilo do texto", resumoEstilo(b)), ...painelEstilo(b, i));
       det.ontoggle = () => (det.open ? abertos.add(i) : abertos.delete(i));
       return h("div", { class: `item ${selecionado === i ? "sel" : ""}`, onclick: () => selecionar(i) },
-        h("div", { class: "item-topo" }, h("b", {}, i + 1), tipo, dup, del),
-        b.original && h("p", { class: "orig" }, b.original),
+        h("div", { class: "item-topo" }, h("b", {}, i + 1), tipo, b.manual ? h("small", { class: "mao", title: "Feito ou ajustado à mão: a IA não passa por cima" }, "✍️") : null, ia, dup, del),
+        orig,
         area,
         h("div", { class: "item-opcoes" }, limpeza, h("label", { class: "check" }, "tamanho", escala)),
         fonte,
@@ -1474,27 +1869,33 @@ async function telaPagina(id) {
   const modelo = seletorModelo(pagina.modelo || config.modelo);
   const btnIA = h("button", { class: "btn primario" }, "✨ Traduzir com IA");
   btnIA.onclick = async () => {
-    if (baloes.length && !confirm("Substituir a tradução atual por uma nova?")) return;
+    const manuais = baloes.filter((b) => b.manual);
+    if (baloes.length > manuais.length && !confirm(manuais.length
+      ? `Traduzir a página de novo com a IA? Os ${manuais.length} balão(ões) feitos ou ajustados à mão ficam como estão.`
+      : "Substituir a tradução atual por uma nova?")) return;
     const fim = botaoCarregando(btnIA, "Traduzindo… (pode levar ~30 s)");
     try {
-      const r = await traduzirComIA(pagina, obra, modelo.value, imgOriginal, (t) => (btnIA.textContent = `✨ ${t}…`));
-      baloes = refinarBaloes(imgOriginal, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
+      const passo = (t) => (btnIA.textContent = `✨ ${t}…`);
+      // com balões feitos à mão, a tradução nova só vai para o banco quando você salvar (nada se perde)
+      const r = await traduzirComIA(pagina, obra, modelo.value, imgOriginal, passo, { gravar: !manuais.length });
+      let novos = juntarComManuais(manuais, refinarBaloes(imgOriginal, (r.baloes || []).filter((b) => querTraduzir(b, obra))));
+      // texto que a IA esqueceu: o site acha e pede a tradução só daquele pedaço
+      const extra = await completarEsquecidos(pagina, obra, modelo.value, imgOriginal, novos, { ignorados, aoPasso: passo });
+      novos = inserirEmOrdem(novos, extra.novos);
+      baloes = novos;
+      ignorados = [...ignorados, ...extra.ignorados].slice(-80);
+      abertos.clear(); selecionado = null;
       pagina.status = "traduzida";
       marcar(); desenharCamada(); desenharLista(); await redesenhar();
-      aviso(`${baloes.length} texto(s) traduzido(s) com ${r.modelo}. Confira e salve.`);
+      aviso(`${baloes.length} texto(s) traduzido(s) com ${r.modelo}${extra.novos.length ? ` (${extra.novos.length} que a IA tinha esquecido foram achados)` : ""}. Confira e salve.`);
     } catch (e) { aviso(e.message, "erro"); }
     fim();
   };
 
-  const btnNovo = h("button", { class: "btn" }, "+ Balão");
-  btnNovo.onclick = () => {
-    baloes.push({ x: 35, y: 10, w: 30, h: 8, tipo: "fala", limpeza: "nenhuma", original: "", traducao: "Texto" });
-    selecionado = baloes.length - 1; marcar(); desenharCamada(); desenharLista(); agendar(0);
-  };
-
   async function salvar() {
-    const r = await salvarImagemTraduzida({ ...pagina, baloes, maiusculas: maiusculas.checked }, obra, { img: imgOriginal, status: "salva", revisao: null });
-    pagina.baloes = baloes; pagina.status = "salva"; pagina.revisao = null;
+    const manual = !!pagina.manual || baloes.some((b) => b.manual) || retoques.length > 0;
+    const r = await salvarImagemTraduzida({ ...pagina, baloes, retoques, ignorados, manual, maiusculas: maiusculas.checked }, obra, { img: imgOriginal, status: "salva", revisao: null });
+    Object.assign(pagina, { baloes, retoques, ignorados, manual, status: "salva", revisao: null });
     alterado = false; btnSalvar.classList.remove("pulsar");
     sincronizarCostura(pagina, baloes, obra, imgOriginal).catch((e) => aviso(`Página vizinha: ${e.message}`, "erro"));
     mostrarRevisao(null);
@@ -1504,8 +1905,8 @@ async function telaPagina(id) {
     const fim = botaoCarregando(btnSalvar, "Salvando…");
     try {
       const r = await salvar();
-      const probs = problemasLocais(r.relatorio, baloes);
-      aviso(probs.length ? `Salvo, mas ${probs.length} balão(ões) com aviso — veja os marcados em vermelho.` : "Página salva!", probs.length ? "erro" : "");
+      const probs = problemasLocais(r.relatorio, baloes, obra);
+      aviso(probs.length ? `Salvo, mas ${probs.length} ponto(s) para conferir — veja os balões em vermelho.` : "Página salva!", probs.length ? "erro" : "");
     } catch (e) { aviso(e.message, "erro"); }
     fim();
   };
@@ -1518,7 +1919,9 @@ async function telaPagina(id) {
       if (alterado || !pagina.traduzida_path) await salvar();
       const r = await revisarPagina(pagina, obra, modelo.value, (passo) => (btnRevisar.textContent = `🔍 ${passo}…`));
       baloes = pagina.baloes.map((b) => ({ ...b }));
+      ignorados = (pagina.ignorados || []).map((t) => ({ ...t }));
       alterado = false; btnSalvar.classList.remove("pulsar");
+      abertos.clear();
       desenharCamada(); desenharLista(); await redesenhar();
       mostrarRevisao(r.revisao);
       aviso(r.status === "revisada" ? "Revisão: tudo certo!" : "Revisão feita — confira os pontos marcados.", r.status === "revisada" ? "" : "erro");
@@ -1545,6 +1948,7 @@ async function telaPagina(id) {
   const btnVer = h("button", { class: "btn" }, "👁 Original");
   btnVer.onclick = () => {
     verOriginal = !verOriginal;
+    if (verOriginal && ferramenta !== "mover") { ferramenta = "mover"; atualizarFerramentas(); }
     btnVer.textContent = verOriginal ? "✏️ Tradução" : "👁 Original";
     camada.hidden = verOriginal;
     redesenhar();
@@ -1552,7 +1956,7 @@ async function telaPagina(id) {
 
   const btnBaixar = h("button", { class: "btn" }, "⬇ Baixar");
   btnBaixar.onclick = async () => {
-    const c = await renderizarPagina(pagina, imgOriginal, baloes, obra, maiusculas.checked, await vizinhasEditor());
+    const c = await renderizarPagina(pagina, imgOriginal, baloes, obra, maiusculas.checked, await vizinhasEditor(), retoques);
     const url = URL.createObjectURL(await canvasParaBlob(c));
     const a = h("a", { href: url, download: `${obra.titulo}-cap${Number(cap.numero)}-p${pagina.ordem}.jpg` });
     document.body.append(a); a.click(); a.remove();
@@ -1570,17 +1974,20 @@ async function telaPagina(id) {
           h("button", { class: "btn", disabled: !ant, onclick: ant && sair(`#/pagina/${ant?.id}`) }, "‹ Anterior"),
           h("span", {}, `${idx + 1} / ${vizinhas.length}`, " ", etiqueta),
           h("button", { class: "btn", disabled: !prox, onclick: prox && sair(`#/pagina/${prox?.id}`) }, "Próxima ›")),
+        barraFerr,
+        dica,
         palco,
-        h("p", { class: "dica" }, "Você vê o resultado final. Arraste a caixa para mover o texto; puxe o canto amarelo para mudar o tamanho e a bolinha de cima para girar. Caixa vermelha = algo para conferir.")),
+        infoMarcas),
       h("aside", { class: "editor-lado cartao" },
         h("label", {}, "Modelo de IA", modelo),
-        h("div", { class: "linha" }, btnIA, btnNovo, btnDesfazer, btnRefazer),
+        h("div", { class: "linha" }, btnIA, btnDesfazer, btnRefazer),
         h("label", { class: "check" }, maiusculas, "Texto em MAIÚSCULAS"),
         caixaRevisao,
         lista,
         h("div", { class: "linha fixo" }, btnSalvar, btnRevisar, btnArte, btnVer, btnBaixar)),
     ),
   );
+  atualizarFerramentas();
   desenharCamada();
   desenharLista();
   mostrarRevisao(pagina.revisao);
@@ -1636,10 +2043,15 @@ async function traduzirGrupo(pags, obra, modelo, aoPasso) {
     for (const p of pags) imgs.push(await carregarImagem(p.original_path));
     const tira = empilhar(imgs);
     const r = await traduzirComIA(pags[0], obra, modelo, tira.canvas, aoPasso, { gravar: false, sempreTrechos: true });
-    const todos = refinarBaloes(tira.canvas, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
+    let todos = refinarBaloes(tira.canvas, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
+    // texto esquecido pela IA, procurado na tira inteira (balão cortado aparece inteiro aqui)
+    const extra = await completarEsquecidos(pags[0], obra, modelo, tira.canvas, todos, { aoPasso });
+    todos = inserirEmOrdem(todos, extra.novos);
     const porPagina = dividirBaloes(todos, tira);
     for (let k = 0; k < pags.length; k++) {
-      const p = pags[k], baloes = porPagina[k];
+      const p = pags[k];
+      // o que foi feito à mão nesta página fica
+      const baloes = juntarComManuais((p.baloes || []).filter((b) => b.manual), porPagina[k]);
       let falhas = [];
       try { falhas = await repintarArte({ ...p, baloes }, obra, modelo, baloes, imgs[k]); }
       catch (e) { falhas = [{ tipo: "repintura", descricao: e.message }]; }
@@ -1670,7 +2082,7 @@ async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = fals
           } else {
             const p = u[0];
             if (!refazer && p.status === "traduzida" && p.baloes?.length) await salvarImagemTraduzida(p, obra);
-            else Object.assign(p, { baloes: (await traduzirESalvar(p, obra, modelo)).baloes });
+            else Object.assign(p, { baloes: (await traduzirESalvar(p, obra, modelo, (t) => tarefa?.mostrar(`página ${p.ordem}: ${t}`))).baloes });
             if (revisar) await revisarPagina(p, obra, modelo);
           }
           break;

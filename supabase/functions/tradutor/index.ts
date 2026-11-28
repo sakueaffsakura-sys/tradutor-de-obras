@@ -8,7 +8,8 @@
 //   chatgpt_desconectar
 //   usar_provedor    { provedor: "api"|"chatgpt" }
 //   listar_modelos                           -> { modelos, recomendados }
-//   traduzir         { pagina_id, modelo?, idioma_destino? }
+//   traduzir         { pagina_id, modelo?, idioma_destino?, so_ler? }
+//   traduzir_balao   { pagina_id, imagem, modelo?, contexto?, manual?, dica? } -> { ignorar, motivo, original, traducao, tipo, texto, rotacao }
 //   repintar         { imagem, mascara, modelo? } -> { imagem }  (IA de imagem redesenha a arte na área da máscara)
 //   publicar_capitulo { capitulo_id, usar_original? } -> { paginas:[links], json:{im1,im2,…} } (links públicos fixos)
 //   bettermanga_ligar { codigo } / bettermanga_status / bettermanga_desligar
@@ -199,14 +200,14 @@ type Escopo = { placas: boolean; sfx: boolean };
 function escopoDa(obra: any): Escopo {
   return { placas: obra?.traduzir_placas !== false, sfx: obra?.traduzir_sfx === true };
 }
-function regrasEscopo(e: Escopo, destino: string) {
+function regrasEscopo(e: Escopo, destino: string, paginaInteira = true) {
   return `O QUE TRADUZIR (analise cada texto antes de decidir; na dúvida sobre algo irrelevante, NÃO inclua):
 - SEMPRE: falas, gritos, pensamentos, caixas de narração e mensagens que os personagens leem ou escrevem (celular, carta, bilhete).
 - ${e.placas ? "SÓ SE IMPORTAR PARA A HISTÓRIA" : "NÃO"}: placas, letreiros, telas, avisos, títulos e outros textos escritos na cena${e.placas ? " (ignore os que são só enfeite do cenário ou não mudam nada para o leitor)" : ""}.
 - ${e.sfx ? "SIM, mas só os legíveis e com sentido" : "NÃO"}: efeitos sonoros / onomatopeias desenhados na arte (BAM, DOH, ARGH, 쾅, ドン…).
-- NUNCA: marca d'água, créditos da scan, nome/logo de site, número de página, assinatura do autor, texto ilegível, letras soltas sem sentido, texto que já está em ${destino}, texto que ficaria igual traduzido (só um nome, só "...", "?!", só números).
+- NUNCA: marca d'água, créditos da scan, nome/logo de site, número de página, assinatura do autor, texto ilegível, letras soltas sem sentido, texto que já está em ${destino}, texto que ficaria igual traduzido (só um nome, só "...", "?!", só números).${paginaInteira ? `
 - Balão CORTADO pela borda de cima ou de baixo da imagem (continua na página vizinha): traduza mesmo assim, com o texto que dá para ler, e marque a caixa até a borda — o site junta as páginas.
-- Antes de responder, confira a imagem de novo de cima a baixo: TODO balão de fala/pensamento/narração tem que estar na lista (balão esquecido fica em inglês na página final). Dois balões grudados = duas entradas, cada uma com a caixa do próprio texto.`;
+- Antes de responder, confira a imagem de novo de cima a baixo: TODO balão de fala/pensamento/narração tem que estar na lista (balão esquecido fica em inglês na página final). Dois balões grudados = duas entradas, cada uma com a caixa do próprio texto.` : ""}`;
 }
 
 function promptSistema(o: { tipo: string; origem: string; destino: string; titulo: string; glossario?: string; contexto?: string; escopo: Escopo; parte?: { i: number; n: number } }) {
@@ -237,6 +238,26 @@ Glossário automático: em "termos", liste os NOMES PRÓPRIOS (personagens, luga
 Responda APENAS com JSON neste formato, sem nenhum texto antes ou depois:
 {"baloes":[{"texto":[30.5,12.2,22,6],"area":[27,10,29,11],"rotacao":0,"tipo":"fala","original":"texto original","traducao":"texto traduzido"}],"termos":[{"original":"성진우","traducao":"Sung Jinwoo"}]}
 tipo pode ser: fala, grito, pensamento, narracao, placa, sfx. Ordene na ordem de leitura. Se não houver texto, responda {"baloes":[],"termos":[]}.`;
+}
+
+// Um texto só (recorte em volta de um balão que o site achou sem tradução, ou que você marcou no editor).
+function promptBalao(o: { tipo: string; origem: string; destino: string; titulo: string; glossario?: string; contexto?: string; escopo: Escopo; dica?: string }) {
+  return `Você é um tradutor profissional de scanlation (mangá, manhwa, manhua, comics).
+Obra: "${o.titulo}" (${o.tipo}). Idioma de origem: ${o.origem === "auto" ? "detecte automaticamente" : o.origem}. Traduza para: ${o.destino}.
+
+Você recebe um RECORTE de uma página. No MEIO do recorte há um texto (balão de fala, pensamento, caixa de narração, placa ou efeito sonoro). O resto do recorte só dá contexto: textos cortados nas bordas do recorte NÃO fazem parte do pedido.
+${regrasEscopo(o.escopo, o.destino, false)}
+${o.dica ? `\nO usuário marcou este texto à mão${o.dica.trim() ? ` (observação dele: ${o.dica.trim()})` : ""}: traduza mesmo que pareça pouco importante, a não ser que seja marca d'água ou crédito.\n` : ""}
+Tarefa:
+1. Leia o texto do meio do recorte inteiro (todo o balão/caixa onde ele está, todas as linhas).
+2. Se ele NÃO precisa de tradução pelas regras acima, responda {"ignorar":true,"motivo":"curto, em português"}.
+3. Se precisa: tradução natural e fluida, como uma scan de qualidade; mantenha o tom e as gírias; nomes próprios como estão (ou como no glossário); tamanho parecido com o original para caber no balão.
+${o.glossario ? `\nGlossário obrigatório (use exatamente estes termos):\n${o.glossario}\n` : ""}${o.contexto ? `\nOutros textos desta página (para manter coerência):\n${o.contexto}\n` : ""}
+Responda APENAS com JSON, sem nada antes ou depois:
+{"ignorar":false,"tipo":"fala","original":"texto original","traducao":"texto traduzido","texto":[x,y,largura,altura],"rotacao":0}
+- "texto": a menor caixa que contém as letras originais DESSE texto, em porcentagem do RECORTE (0 a 100), com x,y no canto superior esquerdo.
+- "rotacao": se o texto estiver inclinado, o ângulo em graus (-90 a 90, positivo = sentido horário); reto = 0.
+- tipo pode ser: fala, grito, pensamento, narracao, placa, sfx.`;
 }
 
 function promptRevisao(o: { destino: string; glossario?: string; baloes: any[]; escopo: Escopo }) {
@@ -510,7 +531,7 @@ async function receberPagina(req: Request) {
   const { data: antiga } = await admin.from("paginas").select("original_path, traduzida_path").eq("capitulo_id", cap.id).eq("ordem", ordem).maybeSingle();
   const { error: e2 } = await admin.from("paginas").upsert({
     capitulo_id: cap.id, user_id: userId, ordem, original_path: path, traduzida_path: null,
-    status: "pendente", baloes: [], erro: null, updated_at: new Date().toISOString(),
+    status: "pendente", baloes: [], erro: null, retoques: [], ignorados: [], manual: false, updated_at: new Date().toISOString(),
   }, { onConflict: "capitulo_id,ordem" });
   if (e2) throw e2;
   const velhos = [antiga?.original_path, antiga?.traduzida_path].filter(Boolean) as string[];
@@ -908,7 +929,9 @@ Deno.serve(async (req) => {
         ? { i: Math.max(1, Number(corpo.parte.i)), n: Math.max(1, Math.min(30, Number(corpo.parte.n))) } : undefined;
       if (recorte && (!/^data:image\/(jpeg|png|webp);base64,/.test(recorte) || recorte.length > 12_000_000)) return json({ erro: "Trecho de imagem inválido." }, 400);
       const extra = corpo.contexto_extra ? String(corpo.contexto_extra).slice(0, 4000) : "";
-      if (!recorte || parte?.i === 1) await admin.from("paginas").update({ status: "traduzindo", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id);
+      // so_ler: só devolve a tradução (o site grava depois, junto com o que foi feito à mão)
+      const soLer = corpo.so_ler === true;
+      if ((!recorte || parte?.i === 1) && !soLer) await admin.from("paginas").update({ status: "traduzindo", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id);
 
       try {
         let imagem = recorte;
@@ -925,7 +948,7 @@ Deno.serve(async (req) => {
 
         const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [imagem], corpo.esforco);
         const { baloes, termos } = lerBaloes(conteudo, escopoDa(obra));
-        if (!recorte) {
+        if (!recorte && !soLer) {
           await admin.from("paginas").update({
             baloes, modelo, status: "traduzida", erro: null, updated_at: new Date().toISOString(),
           }).eq("id", pagina.id);
@@ -933,9 +956,41 @@ Deno.serve(async (req) => {
         return json({ baloes, termos, modelo, provedor });
       } catch (err) {
         const msg = (err as Error).message || String(err);
-        await admin.from("paginas").update({ status: "erro", erro: msg, updated_at: new Date().toISOString() }).eq("id", pagina.id);
+        if (!soLer) await admin.from("paginas").update({ status: "erro", erro: msg, updated_at: new Date().toISOString() }).eq("id", pagina.id);
         return json({ erro: msg }, 502);
       }
+    }
+
+    if (acao === "traduzir_balao") {
+      const provedor = await provedorDo(user.id);
+      if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexão IA." }, 400);
+      const imagem = String(corpo.imagem || "");
+      if (!/^data:image\/(jpeg|png|webp);base64,/.test(imagem) || imagem.length > 8_000_000) return json({ erro: "Recorte de imagem inválido." }, 400);
+      const { data: pagina } = await admin
+        .from("paginas")
+        .select("id, user_id, capitulos(obras(titulo, tipo, idioma_origem, idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
+        .eq("id", corpo.pagina_id).maybeSingle();
+      if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
+      const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
+      const obra: any = (pagina.capitulos as any)?.obras;
+      const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
+      const destino = String(obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)");
+      const escopo = escopoDa(obra);
+      const manual = corpo.manual === true;
+      const sistema = promptBalao({
+        tipo: obra?.tipo || "manhwa", origem: obra?.idioma_origem || "auto", destino, titulo: obra?.titulo || "",
+        glossario: obra?.glossario || "", contexto: corpo.contexto ? String(corpo.contexto).slice(0, 3000) : "", escopo,
+        dica: manual ? String(corpo.dica || " ").slice(0, 200) : undefined,
+      });
+      const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Leia e traduza o texto do meio deste recorte. Responda só o JSON.", [imagem], corpo.esforco);
+      const r = lerJson(conteudo);
+      const caixaTxt = caixa(r.texto);
+      if (r.ignorar === true) return json({ ignorar: true, motivo: String(r.motivo || "não precisa de tradução").slice(0, 200), original: String(r.original || ""), modelo });
+      const b = normalizarBalao({ ...r, texto: caixaTxt || [25, 25, 50, 50], area: caixaTxt || [25, 25, 50, 50] });
+      // quem marcou à mão decide: efeito sonoro/placa traduzidos mesmo se a obra não traduz esses tipos
+      const vale = manual ? !!b.traducao.trim() && semSinais(b.traducao) !== semSinais(b.original) : precisaTraduzir(b, escopo);
+      if (!vale) return json({ ignorar: true, motivo: !b.traducao.trim() ? "sem tradução" : b.tipo === "sfx" || b.tipo === "placa" ? `${b.tipo === "sfx" ? "efeito sonoro" : "placa"} (a obra não traduz esse tipo)` : "fica igual traduzido", original: b.original, modelo });
+      return json({ ignorar: false, tipo: b.tipo, original: b.original, traducao: b.traducao, texto: caixaTxt ? [b.tx, b.ty, b.tw, b.th] : null, rotacao: b.rotacao || 0, modelo });
     }
 
     if (acao === "revisar") {
