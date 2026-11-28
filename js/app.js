@@ -107,10 +107,10 @@ const extensao = (nome) => (nome.match(/\.([a-z0-9]+)$/i)?.[1] || "jpg").toLower
 const ordenarArquivos = (lista) => [...lista].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 
 function botaoCarregando(btn, texto) {
-  const antes = btn.textContent;
+  const antes = [...btn.childNodes];
   btn.disabled = true;
   btn.textContent = texto;
-  return () => { btn.disabled = false; btn.textContent = antes; };
+  return () => { btn.disabled = false; btn.replaceChildren(...antes); };
 }
 
 async function carregarConfig() {
@@ -351,8 +351,9 @@ function formCapitulo(obra, numero) {
 function seletorModelo(atual) {
   const sel = h("select", { class: "modelo" }, h("option", { value: atual }, atual));
   chamar("listar_modelos").then(({ modelos }) => {
-    const lista = modelos.includes(atual) ? modelos : [atual, ...modelos];
-    sel.replaceChildren(...lista.map((m) => h("option", { value: m, selected: m === atual }, m)));
+    if (!modelos.length) return;
+    const escolhido = modelos.includes(atual) ? atual : modelos[0];
+    sel.replaceChildren(...modelos.map((m) => h("option", { value: m, selected: m === escolhido }, m)));
   }).catch(() => {});
   return sel;
 }
@@ -935,66 +936,121 @@ async function telaConexao() {
   tela(h("div", { class: "carregando" }, "Verificando conexão…"));
   let status = { conectado: false };
   try { status = await chamar("status"); } catch (e) { aviso(e.message, "erro"); }
+  $("#pontoConexao").classList.toggle("on", !!status.conectado);
 
-  const chave = h("input", { type: "password", placeholder: "sk-...", autocomplete: "off" });
-  const btnConectar = h("button", { class: "btn primario", type: "submit" }, status.conectado ? "Trocar chave" : "Conectar");
-  const btnDesconectar = h("button", { class: "btn perigo", type: "button" }, "Desconectar");
-  btnDesconectar.onclick = async () => {
-    if (!confirm("Remover a chave da OpenAI deste site?")) return;
-    await chamar("remover_chave");
-    aviso("Desconectado.");
-    $("#pontoConexao").classList.remove("on");
-    telaConexao();
+  // ----- conta do ChatGPT -----
+  const retorno = h("input", { type: "url", placeholder: "http://127.0.0.1:1455/auth/callback?code=…", autocomplete: "off" });
+  const btnConcluir = h("button", { class: "btn sucesso", type: "submit" }, "Concluir conexão");
+  const passo2 = h("form", {
+    class: "passo2", hidden: true,
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      if (!retorno.value.trim()) return aviso("Cole o endereço que apareceu depois de entrar.", "erro");
+      const fim = botaoCarregando(btnConcluir, "Conectando…");
+      try {
+        const r = await chamar("chatgpt_concluir", { retorno: retorno.value.trim() });
+        aviso(`Conta do ChatGPT conectada${r.email ? ` (${r.email})` : ""}!`);
+        telaConexao();
+      } catch (e) { aviso(e.message, "erro"); fim(); }
+    },
+  },
+    h("p", {}, h("b", {}, "Depois de entrar e permitir, "), "o navegador vai abrir uma página que ", h("b", {}, "não carrega"), " (endereço começando com ", h("code", {}, "127.0.0.1"), "). Isso é normal: toque na barra de endereço, copie o endereço inteiro e cole aqui."),
+    retorno, btnConcluir);
+
+  const btnEntrar = h("button", { class: "btn chatgpt", type: "button" }, h("span", { class: "logo-gpt" }, "◎"), status.chatgpt ? "Entrar de novo com o ChatGPT" : "Continuar com o ChatGPT");
+  btnEntrar.onclick = async () => {
+    const aba = window.open("about:blank", "_blank");
+    const fim = botaoCarregando(btnEntrar, "Abrindo…");
+    try {
+      const { url } = await chamar("chatgpt_iniciar");
+      if (aba) aba.location.href = url; else window.open(url, "_blank") || (location.href = url);
+      passo2.hidden = false;
+      retorno.value = "";
+      passo2.scrollIntoView({ behavior: "smooth" });
+    } catch (e) { aba?.close(); aviso(e.message, "erro"); }
+    fim();
+  };
+  const btnSairGpt = h("button", { class: "btn perigo", type: "button" }, "Desconectar ChatGPT");
+  btnSairGpt.onclick = async () => {
+    if (!confirm("Desconectar sua conta do ChatGPT deste site?")) return;
+    const fim = botaoCarregando(btnSairGpt, "Desconectando…");
+    try {
+      const r = await chamar("chatgpt_desconectar");
+      aviso(r.revogado ? "ChatGPT desconectado." : "Desconectado aqui. Para garantir, remova o app em ChatGPT → Configurações → Conexões de login.");
+      telaConexao();
+    } catch (e) { aviso(e.message, "erro"); fim(); }
   };
 
+  const cartaoGpt = h("section", { class: "cartao form" },
+    h("h2", {}, "Sua conta do ChatGPT"),
+    h("p", { class: `estado ${status.chatgpt ? "ok" : ""}` },
+      status.chatgpt ? `● Conectado${status.chatgpt.email ? ` — ${status.chatgpt.email}` : ""}` : "○ Não conectado"),
+    h("div", { class: "explica" },
+      h("p", {}, "Usa o seu plano do ChatGPT (", h("b", {}, "Plus ou Pro"), ") para traduzir, sem chave de API e sem cobrança extra — conta no limite de uso do seu plano."),
+      h("p", {}, "É o login oficial da OpenAI (“Sign in with ChatGPT”). O site não vê suas conversas.")),
+    h("div", { class: "linha" }, btnEntrar, status.chatgpt && btnSairGpt),
+    passo2);
+
+  // ----- chave de API (alternativa) -----
+  const chave = h("input", { type: "password", placeholder: "sk-...", autocomplete: "off" });
+  const btnConectar = h("button", { class: "btn primario", type: "submit" }, status.chave ? "Trocar chave" : "Salvar chave");
+  const btnRemover = h("button", { class: "btn perigo", type: "button" }, "Remover chave");
+  btnRemover.onclick = async () => {
+    if (!confirm("Remover a chave da OpenAI deste site?")) return;
+    await chamar("remover_chave");
+    aviso("Chave removida.");
+    telaConexao();
+  };
   const formChave = h("form", {
-    class: "cartao form",
+    class: "form",
     onsubmit: async (ev) => {
       ev.preventDefault();
       const fim = botaoCarregando(btnConectar, "Testando a chave…");
       try {
         await chamar("salvar_chave", { chave: chave.value });
-        aviso("Conta da OpenAI conectada!");
-        $("#pontoConexao").classList.add("on");
+        aviso("Chave salva!");
         telaConexao();
       } catch (e) { aviso(e.message, "erro"); fim(); }
     },
   },
-    h("h2", {}, "Conta OpenAI (ChatGPT)"),
-    h("p", { class: `estado ${status.conectado ? "ok" : ""}` },
-      status.conectado ? `● Conectado — chave terminada em …${status.final}` : "○ Não conectado"),
-    h("div", { class: "explica" },
-      h("p", {}, h("b", {}, "Importante: "), "a assinatura do ChatGPT (Plus/Pro) não libera uso por outros sites. A OpenAI só permite isso com uma ", h("b", {}, "chave de API"), ", que tem cobrança separada por uso."),
-      h("ol", {},
-        h("li", {}, "Entre em ", h("a", { href: "https://platform.openai.com/api-keys", target: "_blank", rel: "noopener" }, "platform.openai.com/api-keys"), " com a mesma conta do ChatGPT."),
-        h("li", {}, "Adicione crédito em Billing (ex.: US$ 5)."),
-        h("li", {}, "Clique em “Create new secret key”, copie e cole aqui."))),
+    h("p", { class: `estado ${status.chave ? "ok" : ""}` }, status.chave ? `● Chave terminada em …${status.chave.final}` : "○ Nenhuma chave"),
+    h("p", { class: "sub" }, "Cobrança separada por uso, em platform.openai.com/api-keys. Só precisa disso se não quiser usar o plano do ChatGPT."),
     h("label", {}, "Chave de API", chave),
-    h("small", {}, "A chave fica guardada só no servidor do banco (nunca volta para o navegador)."),
-    h("div", { class: "linha" }, btnConectar, status.conectado && btnDesconectar),
-  );
+    h("div", { class: "linha" }, btnConectar, status.chave && btnRemover));
+  const cartaoChave = h("details", { class: "cartao", open: !!status.chave && !status.chatgpt },
+    h("summary", {}, h("b", {}, "Alternativa: chave de API")), formChave);
 
+  // ----- qual usar -----
+  let escolha = null;
+  if (status.chatgpt && status.chave) {
+    const op = (v, t) => {
+      const r = h("input", { type: "radio", name: "provedor", value: v, checked: status.provedor === v });
+      r.onchange = async () => { await chamar("usar_provedor", { provedor: v }); aviso(`Traduzindo com: ${t}`); telaConexao(); };
+      return h("label", { class: "check" }, r, t);
+    };
+    escolha = h("section", { class: "cartao form" }, h("h2", {}, "Usar para traduzir"),
+      op("chatgpt", "Plano do ChatGPT"), op("api", "Chave de API"));
+  }
+
+  // ----- modelo -----
   const selModelo = h("select", {}, h("option", { value: config.modelo }, config.modelo));
   const outro = h("input", { placeholder: "ou digite o nome do modelo" });
   const destino = h("select", {}, DESTINOS.map((d) => h("option", { value: d, selected: config.idioma_destino === d }, d)));
   const btnSalvar = h("button", { class: "btn primario", type: "submit" }, "Salvar preferências");
-  const dicas = h("div", { class: "explica" },
-    h("p", {}, h("b", {}, "Qual modelo escolher?")),
-    h("ul", {},
-      h("li", {}, h("b", {}, "Melhor qualidade: "), "o mais novo da linha GPT‑5 (ex.: gpt-5.1 / gpt-5) ou gpt-4.1 — entendem melhor gírias, contexto e posicionam melhor os balões."),
-      h("li", {}, h("b", {}, "Equilíbrio: "), "gpt-4o."),
-      h("li", {}, h("b", {}, "Mais barato: "), "versões -mini (bom para testar)."),
-      h("li", {}, "Modelos de raciocínio (o3, o4-mini) são mais lentos.")));
-
   if (status.conectado) {
     chamar("listar_modelos").then(({ modelos, recomendados }) => {
       const grupoR = h("optgroup", { label: "Recomendados" }, recomendados.map((m) => h("option", { value: m, selected: m === config.modelo }, m)));
       const grupoT = h("optgroup", { label: "Todos os modelos da sua conta" }, modelos.filter((m) => !recomendados.includes(m)).map((m) => h("option", { value: m, selected: m === config.modelo }, m)));
       selModelo.replaceChildren(grupoR, grupoT);
-      if (!modelos.includes(config.modelo)) selModelo.prepend(h("option", { value: config.modelo, selected: true }, config.modelo));
+      if (!modelos.includes(config.modelo) && modelos.length) {
+        // o modelo salvo não existe nesta conta: troca o padrão pelo melhor disponível
+        const novo = recomendados[0] || modelos[0];
+        selModelo.value = novo;
+        sb.from("configuracoes").upsert({ user_id: usuario.id, modelo: novo, updated_at: new Date().toISOString() }).select().single()
+          .then(({ data }) => { if (data) { config = data; aviso(`Modelo padrão ajustado para ${novo}`); } });
+      }
     }).catch((e) => aviso(e.message, "erro"));
   }
-
   const formModelo = h("form", {
     class: "cartao form",
     onsubmit: async (ev) => {
@@ -1005,20 +1061,22 @@ async function telaConexao() {
         config = checar(await sb.from("configuracoes").upsert(dados).select().single());
         aviso(`Modelo padrão: ${config.modelo}`);
         outro.value = "";
-        selModelo.prepend(h("option", { value: config.modelo, selected: true }, config.modelo));
       } catch (e) { aviso(e.message, "erro"); }
       fim();
     },
   },
     h("h2", {}, "Modelo de tradução"),
-    !status.conectado && h("p", { class: "vazio" }, "Conecte a conta para ver a lista de modelos disponíveis."),
+    !status.conectado && h("p", { class: "vazio" }, "Conecte sua conta para ver a lista de modelos disponíveis."),
     h("label", {}, "Modelo padrão", selModelo, outro),
     h("label", {}, "Idioma padrão de destino", destino),
-    dicas,
-    btnSalvar,
-  );
+    h("div", { class: "explica" },
+      h("p", {}, h("b", {}, "Dica: "), "o modelo mais novo e mais forte da lista dá a melhor tradução e posiciona melhor os balões. Os menores (mini) são mais rápidos e gastam menos do seu limite.")),
+    btnSalvar);
 
-  tela(h("h1", {}, "Conexão com a IA"), h("div", { class: "grade-conexao" }, formChave, formModelo));
+  tela(h("h1", {}, "Conexão com a IA"),
+    h("div", { class: "grade-conexao" },
+      h("div", { class: "coluna" }, cartaoGpt, cartaoChave, escolha),
+      formModelo));
 }
 
 // ---------- rotas ----------

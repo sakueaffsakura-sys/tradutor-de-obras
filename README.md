@@ -6,8 +6,8 @@ Site para traduzir **mangá, manhwa, manhua e comics** com IA da OpenAI (modelo 
 
 ## Como usar
 1. **Criar conta** na tela inicial (e-mail + senha).
-2. **Conexão IA** → cole sua chave de API da OpenAI (`sk-...`, em platform.openai.com/api-keys) e escolha o modelo padrão.
-   A assinatura do ChatGPT Plus não funciona em outros sites; é preciso a chave de API (cobrança por uso).
+2. **Conexão IA** → toque em **Continuar com o ChatGPT** e entre com sua conta (Plus/Pro). Depois de permitir, o navegador abre um endereço `http://127.0.0.1:1455/...` que não carrega: copie esse endereço inteiro e cole no site. Pronto: a tradução usa o limite do seu plano, sem chave de API.
+   Alternativa: colar uma chave de API (`sk-...`, cobrança separada por uso).
 3. **Obras → + Nova obra**: título, tipo, idiomas e glossário de nomes (deixa a tradução consistente).
 4. Na obra, **+ Novo capítulo** e envie todas as páginas (ordenadas pelo nome do arquivo).
 5. No capítulo, **Traduzir tudo e salvar** — ou abra uma página para revisar: arraste/redimensione os balões, edite o texto e salve.
@@ -20,6 +20,6 @@ Site para traduzir **mangá, manhwa, manhua e comics** com IA da OpenAI (modelo 
 ## Como funciona
 - `index.html`, `css/`, `js/` — site estático (GitHub Pages).
 - **Supabase** (projeto `tradutor-de-obras`): Postgres com tabelas `obras`, `capitulos`, `paginas`, `configuracoes`, `chaves_api` (RLS: cada usuário só vê o que é dele) + bucket privado `obras` para as imagens.
-- `supabase/functions/tradutor` — função do servidor que guarda a chave da OpenAI (nunca volta para o navegador), lista os modelos da sua conta e traduz a página: envia a imagem ao modelo, que devolve posição + texto traduzido de cada balão (com glossário e contexto das páginas anteriores).
+- `supabase/functions/tradutor` — função do servidor que faz o login oficial “Sign in with ChatGPT” (OAuth com PKCE, tokens guardados só no servidor e renovados sozinhos) ou guarda a chave da OpenAI (nunca volta para o navegador), lista os modelos da sua conta e traduz a página: envia a imagem ao modelo, que devolve posição + texto traduzido de cada balão (com glossário e contexto das páginas anteriores).
 - O navegador desenha a tradução por cima da página e salva a imagem final.
 - `supabase/migrations/` — SQL do banco.
