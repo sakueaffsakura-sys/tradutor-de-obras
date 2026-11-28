@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { SUPABASE_URL, SUPABASE_KEY, BUCKET } from "./config.js";
-import { renderizar, canvasParaBlob, refinarBaloes, modoLimpeza, TIPOS_BALAO, MODOS_LIMPEZA } from "./render.js";
+import { renderizar, canvasParaBlob, refinarBaloes, modoLimpeza, fundosDosBaloes, TIPOS_BALAO, MODOS_LIMPEZA } from "./render.js";
+import { chaveRepintura, prepararRepintura, montarRemendo } from "./repintura.js";
 import { opcoesFontes, fonteDoBalao, carregarFonte } from "./fontes.js";
 import { analisarArquivos, prepararImagem, obraDoHtml, normalizarObraComix, decodificar, bookmarklet } from "./importar.js";
 import "./comix-core.js"; // Zip e salvarArquivo (globalThis.TDOCore)
@@ -63,6 +64,15 @@ async function chamar(acao, dados = {}) {
   return j;
 }
 
+// Tradução e revisão usam o raciocínio máximo do modelo; se passar do tempo do servidor, repete com esforço médio.
+async function chamarIA(acao, dados) {
+  try { return await chamar(acao, dados); }
+  catch (e) {
+    if (!/Erro 5\d\d|WORKER|timed? ?out|tempo limite|Failed to fetch|NetworkError|Load failed/i.test(e.message)) throw e;
+    return await chamar(acao, { ...dados, esforco: "medium" });
+  }
+}
+
 function checar({ data, error }) {
   if (error) throw error;
   return data;
@@ -87,6 +97,26 @@ async function carregarImagem(path) {
   img.src = url;
   await img.decode();
   return img;
+}
+
+// Remendos redesenhados pela IA de imagem (ficam guardados; carregados uma vez por sessão)
+const cacheRemendo = new Map();
+function carregarRemendo(path) {
+  if (!cacheRemendo.has(path)) {
+    const p = carregarImagem(path);
+    p.catch(() => cacheRemendo.delete(path));
+    cacheRemendo.set(path, p);
+  }
+  return cacheRemendo.get(path);
+}
+const opcoesRender = (obra, maiusculas) => ({ maiusculas: !!maiusculas, fontePadrao: obra?.fonte, carregarRemendo });
+
+// Preferência: redesenhar com a IA de imagem o texto que está sobre o desenho (padrão: ligado)
+const repintarLigado = () => localStorage.getItem("tdo_repintar") !== "0";
+function opcaoRepintar() {
+  const c = h("input", { type: "checkbox", checked: repintarLigado() });
+  c.onchange = () => localStorage.setItem("tdo_repintar", c.checked ? "1" : "0");
+  return h("label", { class: "inline check", title: "Onde o texto está em cima do desenho (efeitos sonoros, texto fora do balão), a IA de imagem da sua conta redesenha a arte embaixo, na qualidade máxima. Leva mais tempo." }, c, "redesenhar a arte com a IA de imagem");
 }
 
 function imgAssinada(path, attrs = {}) {
@@ -413,19 +443,65 @@ function seletorModelo(atual) {
 }
 
 async function traduzirESalvar(pagina, obra, modelo) {
-  const r = await chamar("traduzir", { pagina_id: pagina.id, modelo });
+  const r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
   const img = await carregarImagem(pagina.original_path);
   // ajusta as caixas às letras reais da imagem (a IA erra as posições)
   const baloes = refinarBaloes(img, r.baloes || []);
-  const salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+  let falhas = [];
+  try {
+    falhas = await repintarArte({ ...pagina, baloes }, obra, modelo, baloes, img);
+  } catch (e) { falhas = [{ tipo: "repintura", descricao: e.message }]; }
+  const salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img, revisao: falhas.length ? { quando: new Date().toISOString(), corrigidos: [], pendentes: falhas } : undefined });
   URL.revokeObjectURL(img.src);
-  return { ...r, baloes, relatorio: salvo.relatorio };
+  return { ...r, baloes, relatorio: salvo.relatorio, falhas };
+}
+
+// Redesenha com a IA de imagem a arte embaixo dos textos que não estão num balão liso.
+// Altera `baloes` (b.repintura). Devolve a lista de falhas (a página continua com a limpeza local nelas).
+async function repintarArte(pagina, obra, modelo, baloes, img, { aoPasso, forcar = [] } = {}) {
+  const ligado = repintarLigado();
+  const fundos = fundosDosBaloes(img, baloes);
+  const fila = [];
+  baloes.forEach((b, i) => {
+    const modo = modoLimpeza(b);
+    if (modo === "nenhuma" || modo === "caixa") return;
+    if (!String(b.original || "").trim() && !forcar.includes(i)) return;
+    const quer = modo === "ia" || (ligado && modo === "auto" && fundos[i] === "arte") || forcar.includes(i);
+    if (!quer) return;
+    if (b.repintura?.chave === chaveRepintura(b) && !forcar.includes(i)) return;
+    fila.push(i);
+  });
+  const falhas = [];
+  let parar = null, feitos = 0;
+  const umBalao = async (i) => {
+    if (parar) return;
+    const b = baloes[i];
+    try {
+      const prep = prepararRepintura(img, b);
+      const r = await chamar("repintar", { imagem: prep.imagem, mascara: prep.mascara, modelo, dica: b.original || "" });
+      const rem = await montarRemendo(img, prep, r.imagem);
+      const path = `${usuario.id}/${obra.id}/${pagina.capitulo_id}/remendos/${pagina.id.slice(0, 8)}-${i}-${Date.now().toString(36)}.png`;
+      checar(await sb.storage.from(BUCKET).upload(path, rem.blob, { upsert: true, contentType: "image/png" }));
+      const antigo = b.repintura?.path;
+      b.repintura = { path, x: rem.x, y: rem.y, w: rem.w, h: rem.h, chave: chaveRepintura(b) };
+      if (antigo && antigo !== path) { sb.storage.from(BUCKET).remove([antigo]).catch(() => {}); cacheRemendo.delete(antigo); }
+    } catch (e) {
+      if (ERRO_FATAL.test(e.message)) parar = e.message;
+      falhas.push({ balao: i, tipo: "repintura", descricao: `A IA de imagem não redesenhou a arte (${e.message}). Ficou a limpeza automática — confira.` });
+    }
+    feitos++;
+    aoPasso?.(`redesenhando a arte ${feitos}/${fila.length}`);
+  };
+  if (fila.length) aoPasso?.(`redesenhando a arte 0/${fila.length}`);
+  // 2 de cada vez (cada uma leva ~20–60 s)
+  for (let k = 0; k < fila.length; k += 2) await Promise.all(fila.slice(k, k + 2).map(umBalao));
+  return falhas;
 }
 
 // Gera a imagem final, guarda no armazenamento e atualiza a página no banco.
 async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, revisao } = {}) {
   const img = imgPronta || await carregarImagem(pagina.original_path);
-  const canvas = await renderizar(img, pagina.baloes || [], { maiusculas: !!pagina.maiusculas, fontePadrao: obra?.fonte });
+  const canvas = await renderizar(img, pagina.baloes || [], opcoesRender(obra, pagina.maiusculas));
   if (!imgPronta) URL.revokeObjectURL(img.src);
   const blob = await canvasParaBlob(canvas);
   const path = `${usuario.id}/${obra.id}/${pagina.capitulo_id}/traduzidas/${String(pagina.ordem).padStart(3, "0")}-${pagina.id.slice(0, 8)}-${Date.now().toString(36)}.jpg`;
@@ -450,50 +526,53 @@ function problemasLocais(relatorio, baloes) {
     if (r.vazio && b.original) lista.push({ balao: r.indice, tipo: "vazio", descricao: "Balão sem tradução." });
     if (r.restos) lista.push({ balao: r.indice, tipo: "sobrou_original", descricao: "Pode ter sobrado texto original perto deste balão." });
     if (!r.coube) lista.push({ balao: r.indice, tipo: "layout", descricao: `O texto não coube no balão (fonte no mínimo: ${r.tamanho}px). Encurte o texto ou aumente a caixa.` });
+    if (r.arte && !r.repintado && !r.vazio && modoLimpeza(b) === "auto" && repintarLigado()) lista.push({ balao: r.indice, tipo: "arte", descricao: "Texto sobre o desenho apagado só pela limpeza automática (sem redesenho da IA). Confira." });
   });
   return lista;
 }
 
-// Revisão completa de uma página: confere localmente + IA compara original x traduzida,
-// aplica correções automáticas, redesenha e salva. Resultado: "revisada" ou "atencao".
+// Revisão completa de uma página, em rodadas: redesenha a arte → salva → a IA compara original x traduzida →
+// aplica as correções → redesenha o que precisar → salva → a IA confere de novo (até 3 vezes).
+// Resultado: "revisada" (tudo certo) ou "atencao" (sobrou algo para conferir).
+const RODADAS_REVISAO = 3;
 async function revisarPagina(pagina, obra, modelo, aoPasso) {
   if (!pagina.baloes?.length && !PRONTAS.includes(pagina.status)) throw new Error("Traduza a página antes de revisar.");
   const img = await carregarImagem(pagina.original_path);
   try {
     let baloes = (pagina.baloes || []).map((b) => ({ ...b }));
-    aoPasso?.("conferindo");
-    // 1) desenha e salva a versão atual (garante que a IA veja o resultado de verdade)
-    let salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
-    // 2) correção automática do que dá para ver sem IA: sobra de texto -> amplia a área de limpeza
-    let mudou = false;
-    for (const r of salvo.relatorio) {
-      const b = baloes[r.indice];
-      if (r.restos && b && modoLimpeza(b) === "auto") { ampliarLimpeza(b); mudou = true; }
-    }
-    if (mudou) salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
-    // 3) revisão da IA
-    aoPasso?.("IA revisando");
-    const r = await chamar("revisar", { pagina_id: pagina.id, modelo });
-    const aplicados = [];
-    for (const p of r.problemas || []) {
-      const b = p.balao != null ? baloes[p.balao] : null;
-      if (p.tipo === "traducao" && b && p.correcao) { b.traducao = p.correcao; aplicados.push(p); }
-      else if (p.tipo === "sobrou_original" && b) {
-        if (b.ampliado >= 2 || modoLimpeza(b) !== "auto") b.limpeza = "caixa"; else ampliarLimpeza(b);
-        aplicados.push(p);
-      }
-    }
-    if (r.faltando?.length) {
-      baloes = baloes.concat(refinarBaloes(img, r.faltando));
-      aplicados.push(...r.faltando.map(() => ({ tipo: "faltando", descricao: "Texto que faltava foi adicionado." })));
-    }
-    if (aplicados.length) {
-      aoPasso?.("corrigindo");
+    // caixas brancas que a revisão antiga colocava sobre o desenho: volta para apagar/redesenhar
+    for (const b of baloes) if (b.limpeza === "caixa" && b.ampliado >= 1) { b.limpeza = "auto"; delete b.ampliado; }
+    const corrigidos = [];
+    let falhas = [], salvo = null, r = null, aplicados = [];
+    for (let rodada = 1; ; rodada++) {
+      const nome = rodada > 1 ? ` (${rodada}ª rodada)` : "";
+      falhas = await repintarArte(pagina, obra, modelo, baloes, img, { aoPasso: (t) => aoPasso?.(t + nome) });
+      aoPasso?.("salvando" + nome);
       salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+      // o que dá para ver sem IA: sobra de texto num balão liso -> amplia a área de limpeza
+      let mudou = false;
+      const fundos = fundosDosBaloes(img, baloes);
+      for (const x of salvo.relatorio) {
+        const b = baloes[x.indice];
+        if (x.restos && b && modoLimpeza(b) === "auto" && fundos[x.indice] === "liso" && (b.ampliado || 0) < 3) { ampliarLimpeza(b); mudou = true; }
+      }
+      if (mudou) salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img });
+      if (rodada > RODADAS_REVISAO) break;
+      aoPasso?.("IA revisando" + nome);
+      r = await chamarIA("revisar", { pagina_id: pagina.id, modelo });
+      aplicados = aplicarRevisao(r, baloes, fundos);
+      if (r.faltando?.length) {
+        baloes = baloes.concat(refinarBaloes(img, r.faltando));
+        aplicados.push(...r.faltando.map(() => ({ tipo: "faltando", descricao: "Texto que faltava foi adicionado." })));
+      }
+      if (!aplicados.length) break;
+      corrigidos.push(...aplicados);
+      aoPasso?.("corrigindo" + nome);
     }
     const locais = problemasLocais(salvo.relatorio, baloes);
-    const pendentes = [...locais, ...(r.problemas || []).filter((p) => !aplicados.includes(p))];
-    const revisao = { quando: new Date().toISOString(), nota: r.nota, modelo: r.modelo, corrigidos: aplicados, pendentes };
+    const daIA = (r?.problemas || []).filter((p) => !aplicados.includes(p));
+    const pendentes = [...locais, ...falhas, ...daIA];
+    const revisao = { quando: new Date().toISOString(), nota: r?.nota, modelo: r?.modelo, corrigidos, pendentes };
     const status = pendentes.length ? "atencao" : "revisada";
     checar(await sb.from("paginas").update({ status, revisao }).eq("id", pagina.id));
     Object.assign(pagina, { baloes, status, revisao });
@@ -501,6 +580,47 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
   } finally {
     URL.revokeObjectURL(img.src);
   }
+}
+
+// Aplica nos balões as correções que a IA da revisão apontou. Devolve as que foram aplicadas.
+function aplicarRevisao(r, baloes, fundos) {
+  const aplicados = [];
+  for (const p of r.problemas || []) {
+    const b = p.balao != null ? baloes[p.balao] : null;
+    if (!b) continue;
+    if (p.tipo === "traducao" && p.correcao && p.correcao.trim() !== String(b.traducao || "").trim()) {
+      b.traducao = p.correcao; aplicados.push(p);
+    } else if (p.tipo === "sobrou_original") {
+      const modo = modoLimpeza(b);
+      if (modo === "nenhuma") continue;
+      if (modo === "caixa") { b.limpeza = "auto"; aplicados.push(p); continue; }
+      if (fundos[p.balao] === "liso" && modo !== "ia") {
+        if ((b.ampliado || 0) < 3) { ampliarLimpeza(b); aplicados.push(p); }
+        else if (repintarLigado()) { b.limpeza = "ia"; aplicados.push(p); }
+      } else if (repintarLigado() && (b.repintar_maior || 0) < 2) {
+        // sobre o desenho: a IA de imagem redesenha de novo, numa área maior
+        b.repintar_maior = (b.repintar_maior || 0) + (b.repintura ? 1 : 0);
+        if (!b.repintura) ampliarLimpeza(b);
+        b.repintura = null;
+        aplicados.push(p);
+      }
+    } else if (p.tipo === "mancha" && repintarLigado() && modoLimpeza(b) !== "nenhuma") {
+      // apagado ficou feio (mancha/caixa/fundo que não combina): a IA de imagem redesenha
+      if (b.repintura) {
+        if ((b.repintar_maior || 0) >= 2) continue;
+        b.repintar_maior = (b.repintar_maior || 0) + 1;
+      }
+      b.limpeza = "ia"; b.repintura = null;
+      aplicados.push(p);
+    } else if (p.tipo === "layout") {
+      b.livre = false;
+      if (p.correcao && p.correcao.trim() !== String(b.traducao || "").trim() && p.correcao.length < String(b.traducao || "").length) b.traducao = p.correcao;
+      else if ((b.escala || 1) > 0.65) b.escala = Math.round((b.escala || 1) * 0.88 * 100) / 100;
+      else continue;
+      aplicados.push(p);
+    }
+  }
+  return aplicados;
 }
 
 function ampliarLimpeza(b) {
@@ -593,6 +713,7 @@ async function telaCapitulo(id) {
       h("label", { class: "inline" }, "Modelo", modelo),
       h("label", { class: "inline check" }, refazer, "refazer as já traduzidas"),
       h("label", { class: "inline check" }, revisarDepois, "revisar depois de traduzir"),
+      opcaoRepintar(),
       btnTudo,
       btnRevisar,
       progresso,
@@ -631,7 +752,7 @@ async function telaPagina(id) {
   let pedido = 0, timer = null;
   async function redesenhar() {
     const meu = ++pedido;
-    const c = verOriginal ? null : await renderizar(imgOriginal, baloes, { maiusculas: maiusculas.checked, fontePadrao: obra.fonte });
+    const c = verOriginal ? null : await renderizar(imgOriginal, baloes, opcoesRender(obra, maiusculas.checked));
     if (meu !== pedido) return;
     const W = imgOriginal.naturalWidth, H = imgOriginal.naturalHeight;
     if (previa.width !== W || previa.height !== H) { previa.width = W; previa.height = H; }
@@ -683,6 +804,7 @@ async function telaPagina(id) {
         if (redim) { b.w = Math.max(2, Math.min(100 - b.x, b0.w + dx)); b.h = Math.max(1, Math.min(100 - b.y, b0.h + dy)); }
         else { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = Math.max(0, Math.min(100 - b.h, b0.y + dy)); }
         Object.assign(div.style, { left: b.x + "%", top: b.y + "%", width: b.w + "%", height: b.h + "%" });
+        b.livre = true; // posição escolhida por você: o texto fica nesta caixa, sem seguir o formato do balão
         marcar(); agendar(250);
       };
       const soltar = () => { div.removeEventListener("pointermove", mover); div.removeEventListener("pointerup", soltar); agendar(0); };
@@ -748,7 +870,7 @@ async function telaPagina(id) {
     if (baloes.length && !confirm("Substituir a tradução atual por uma nova?")) return;
     const fim = botaoCarregando(btnIA, "Traduzindo… (pode levar ~30 s)");
     try {
-      const r = await chamar("traduzir", { pagina_id: id, modelo: modelo.value });
+      const r = await chamarIA("traduzir", { pagina_id: id, modelo: modelo.value });
       baloes = refinarBaloes(imgOriginal, r.baloes || []);
       pagina.status = "traduzida";
       marcar(); desenharCamada(); desenharLista(); await redesenhar();
@@ -796,6 +918,22 @@ async function telaPagina(id) {
     fim();
   };
 
+  // redesenha a arte embaixo do texto com a IA de imagem (todos os textos sobre desenho; ou o balão selecionado)
+  const btnArte = h("button", { class: "btn", title: "A IA de imagem redesenha o desenho embaixo do texto original" }, "🎨 Redesenhar arte");
+  btnArte.onclick = async () => {
+    if (!baloes.length) return aviso("Traduza a página primeiro.");
+    const forcar = selecionado != null ? [selecionado] : [];
+    const fim = botaoCarregando(btnArte, "Redesenhando…");
+    try {
+      const falhas = await repintarArte(pagina, obra, modelo.value, baloes, imgOriginal, { forcar, aoPasso: (t) => (btnArte.textContent = `🎨 ${t}…`) });
+      marcar(); await redesenhar();
+      const feitos = baloes.filter((b) => b.repintura).length;
+      if (falhas.length) aviso(falhas[0].descricao, "erro");
+      else aviso(feitos ? "Arte redesenhada. Confira e salve." : "Nenhum texto sobre o desenho nesta página. Para forçar, selecione o balão e toque de novo.");
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
+  };
+
   const btnVer = h("button", { class: "btn" }, "👁 Original");
   btnVer.onclick = () => {
     verOriginal = !verOriginal;
@@ -806,7 +944,7 @@ async function telaPagina(id) {
 
   const btnBaixar = h("button", { class: "btn" }, "⬇ Baixar");
   btnBaixar.onclick = async () => {
-    const c = await renderizar(imgOriginal, baloes, { maiusculas: maiusculas.checked, fontePadrao: obra.fonte });
+    const c = await renderizar(imgOriginal, baloes, opcoesRender(obra, maiusculas.checked));
     const url = URL.createObjectURL(await canvasParaBlob(c));
     const a = h("a", { href: url, download: `${obra.titulo}-cap${Number(cap.numero)}-p${pagina.ordem}.jpg` });
     document.body.append(a); a.click(); a.remove();
@@ -832,7 +970,7 @@ async function telaPagina(id) {
         h("label", { class: "check" }, maiusculas, "Texto em MAIÚSCULAS"),
         caixaRevisao,
         lista,
-        h("div", { class: "linha fixo" }, btnSalvar, btnRevisar, btnVer, btnBaixar)),
+        h("div", { class: "linha fixo" }, btnSalvar, btnRevisar, btnArte, btnVer, btnBaixar)),
     ),
   );
   desenharCamada();

@@ -9,6 +9,7 @@
 //   usar_provedor    { provedor: "api"|"chatgpt" }
 //   listar_modelos                           -> { modelos, recomendados }
 //   traduzir         { pagina_id, modelo?, idioma_destino? }
+//   repintar         { imagem, mascara, modelo? } -> { imagem }  (IA de imagem redesenha a arte na área da máscara)
 //   publicar_capitulo { capitulo_id, usar_original? } -> { paginas:[links], json:{im1,im2,…} } (links públicos fixos)
 //   bettermanga_ligar { codigo } / bettermanga_status / bettermanga_desligar
 //   bettermanga_obra { obra_id } / bettermanga_buscar { busca }
@@ -153,7 +154,7 @@ async function responsesStream(token: string, corpo: Record<string, unknown>) {
     throw new Error(`OpenAI (${r.status}): ${d?.error?.message || d?.raw || r.statusText}`);
   }
   const leitor = r.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "", texto = "", concluido = false, uso = null;
+  let buffer = "", texto = "", concluido = false, uso = null, imagem: string | null = null;
   while (true) {
     const { value, done } = await leitor.read();
     if (done) break;
@@ -167,6 +168,7 @@ async function responsesStream(token: string, corpo: Record<string, unknown>) {
       let ev: any;
       try { ev = JSON.parse(dados); } catch { continue; }
       if (ev.type === "response.output_text.delta") texto += ev.delta || "";
+      else if (ev.type === "response.output_item.done" && ev.item?.type === "image_generation_call" && ev.item.result) imagem = ev.item.result;
       else if (ev.type === "response.completed") { concluido = true; uso = ev.response?.usage || null; }
       else if (ev.type === "response.failed" || ev.type === "error") {
         const cod = ev.response?.error?.code || ev.error?.code || ev.code || "";
@@ -179,7 +181,7 @@ async function responsesStream(token: string, corpo: Record<string, unknown>) {
     }
   }
   if (!concluido) throw new Error("OpenAI: a resposta terminou antes de concluir.");
-  return { texto, uso };
+  return { texto, uso, imagem };
 }
 
 // ---------- tradução ----------
@@ -228,6 +230,9 @@ Verifique na imagem traduzida:
 2. Texto que existe na original mas não foi traduzido nem está na lista — tipo "faltando" (informe as caixas).
 3. Tradução cortada, saindo do balão, pequena demais ou ilegível — tipo "layout".
 4. Tradução errada, sem sentido, literal demais ou com erro de português — tipo "traducao" (dê a correção).
+5. Onde o texto original foi apagado: mancha, borrão, retângulo/caixa de cor diferente, degradê quebrado, traço do desenho cortado ou fundo que não combina com o resto — tipo "mancha".
+6. Tradução com uma letra ou sílaba por linha, palavra cortada no meio, texto encostando/passando da borda ou dos espinhos do balão — tipo "layout" (em "correcao", se ajudar, uma versão mais curta do texto).
+Olhe cada balão com atenção, detalhe por detalhe, comparando as duas imagens.
 
 Responda APENAS com JSON:
 {"ok":true|false,"nota":0-10,"problemas":[{"balao":0,"tipo":"traducao","descricao":"curta, em português","correcao":"novo texto (só para tipo traducao)"}],
@@ -283,29 +288,51 @@ async function provedorDo(userId: string) {
   return temChatgpt ? "chatgpt" : temChave ? "api" : null;
 }
 
-// Pergunta ao modelo (plano do ChatGPT ou chave de API) com texto + imagens. Devolve o texto da resposta.
-async function perguntarModelo(userId: string, provedor: string, modelo: string, sistema: string, pedido: string, imagens: string[]) {
-  if (provedor === "chatgpt") {
-    const corpo = {
-      model: modelo,
-      instructions: sistema,
-      input: [{ role: "user", content: [
-        { type: "input_text", text: pedido },
-        ...imagens.map((url) => ({ type: "input_image", image_url: url, detail: "high" })),
-      ] }],
-    };
-    let tk = await tokenChatGPT(userId);
-    try { return (await responsesStream(tk, corpo)).texto; }
+// Raciocínio no máximo que o modelo aceita (modelos de raciocínio); se o modelo recusar, tenta o próximo nível.
+// "high" é o teto usado: acima disso a resposta passa do tempo limite da função. Se mesmo assim passar,
+// o site pede de novo com esforco "medium".
+const esforcoAceito = new Map<string, string | null>();
+const raciocina = (m: string) => /^(gpt-[5-9]|o\d)/i.test(m);
+async function comEsforco<T>(modelo: string, pedido: unknown, fazer: (esforco: string | null) => Promise<T>): Promise<T> {
+  const teto = pedido === "medium" || pedido === "low" ? pedido : "high";
+  const ordem = !raciocina(modelo) ? [null]
+    : esforcoAceito.has(modelo) && esforcoAceito.get(modelo) === null ? [null] : [teto, null];
+  let ultimo: unknown;
+  for (const e of ordem) {
+    try { const r = await fazer(e); esforcoAceito.set(modelo, e); return r; }
     catch (err) {
-      if (!/OpenAI \(401\)/.test((err as Error).message)) throw err;
-      tk = await tokenChatGPT(userId, true);
-      return (await responsesStream(tk, corpo)).texto;
+      ultimo = err;
+      if (!e || !/reasoning|effort|unsupported|not supported|não suport/i.test((err as Error).message)) throw err;
     }
   }
+  throw ultimo;
+}
+
+// Pergunta ao modelo (plano do ChatGPT ou chave de API) com texto + imagens. Devolve o texto da resposta.
+async function perguntarModelo(userId: string, provedor: string, modelo: string, sistema: string, pedido: string, imagens: string[], esforcoPedido: unknown = null) {
+  if (provedor === "chatgpt") {
+    return await comEsforco(modelo, esforcoPedido, async (esforco) => {
+      const corpo: Record<string, unknown> = {
+        model: modelo,
+        instructions: sistema,
+        input: [{ role: "user", content: [
+          { type: "input_text", text: pedido },
+          ...imagens.map((url) => ({ type: "input_image", image_url: url, detail: "high" })),
+        ] }],
+      };
+      if (esforco) corpo.reasoning = { effort: esforco };
+      let tk = await tokenChatGPT(userId);
+      try { return (await responsesStream(tk, corpo)).texto; }
+      catch (err) {
+        if (!/OpenAI \(401\)/.test((err as Error).message)) throw err;
+        tk = await tokenChatGPT(userId, true);
+        return (await responsesStream(tk, corpo)).texto;
+      }
+    });
+  }
   const chave = (await chaveDo(userId))!;
-  const resposta = await openaiJson(chave, "/chat/completions", {
-    method: "POST",
-    body: JSON.stringify({
+  return await comEsforco(modelo, esforcoPedido, async (esforco) => {
+    const corpo: Record<string, unknown> = {
       model: modelo,
       response_format: { type: "json_object" },
       messages: [
@@ -315,9 +342,74 @@ async function perguntarModelo(userId: string, provedor: string, modelo: string,
           ...imagens.map((url) => ({ type: "image_url", image_url: { url, detail: "high" } })),
         ] },
       ],
-    }),
+    };
+    if (esforco) corpo.reasoning_effort = esforco;
+    const resposta = await openaiJson(chave, "/chat/completions", { method: "POST", body: JSON.stringify(corpo) });
+    return resposta?.choices?.[0]?.message?.content || "{}";
   });
-  return resposta?.choices?.[0]?.message?.content || "{}";
+}
+
+// ---------- redesenho da arte (IA de imagem) ----------
+const PROMPT_REPINTAR = `This is a crop of a comic/manhwa page. Inside the masked (transparent) area there is lettering (speech text or sound effects) drawn over the artwork.
+Remove ALL lettering in the masked area and repaint the artwork that was underneath, continuing exactly the surrounding drawing: same line art, colors, shading, gradients, screentone, hair strands, clothing folds and background texture.
+Do not add any text, letters, numbers, speech bubbles, logos or new objects. Do not change anything outside the masked area. Keep the same art style and resolution.`;
+const dataParaBytes = (u: string) => Uint8Array.from(atob(u.slice(u.indexOf(",") + 1)), (c) => c.charCodeAt(0));
+let modeloImagemCache: string | null = null;
+async function modeloImagemApi(chave: string) {
+  if (modeloImagemCache) return modeloImagemCache;
+  try {
+    const d = await openaiJson(chave, "/models");
+    const ids: string[] = (d.data || []).map((m: any) => m.id).filter((id: string) => /^gpt-image-\d/.test(id) && !/mini/.test(id));
+    ids.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    modeloImagemCache = ids[0] || "gpt-image-1";
+  } catch { modeloImagemCache = "gpt-image-1"; }
+  return modeloImagemCache;
+}
+async function repintarApi(chave: string, imagem: string, mascara: string, prompt: string) {
+  const modelo = await modeloImagemApi(chave);
+  const tipo = imagem.slice(5, imagem.indexOf(";")) || "image/png";
+  const tentar = async (fidelidade: boolean) => {
+    const fd = new FormData();
+    fd.append("model", modelo);
+    fd.append("image", new Blob([dataParaBytes(imagem)], { type: tipo }), tipo === "image/png" ? "pagina.png" : "pagina.jpg");
+    fd.append("mask", new Blob([dataParaBytes(mascara)], { type: "image/png" }), "mascara.png");
+    fd.append("prompt", prompt);
+    fd.append("quality", "high");
+    fd.append("size", "auto");
+    fd.append("n", "1");
+    if (fidelidade) fd.append("input_fidelity", "high");
+    const r = await fetch(`${OPENAI}/images/edits`, { method: "POST", headers: { Authorization: `Bearer ${chave}` }, body: fd });
+    const d = await lerResposta(r);
+    if (!r.ok) throw new Error(`OpenAI (${r.status}): ${d?.error?.message || d?.raw || r.statusText}`);
+    const b64 = d?.data?.[0]?.b64_json;
+    if (!b64) throw new Error("A IA de imagem não devolveu imagem.");
+    return b64 as string;
+  };
+  try { return await tentar(true); }
+  catch (e) { if (/input_fidelity/i.test((e as Error).message)) return await tentar(false); throw e; }
+}
+async function repintarChatGPT(userId: string, modelo: string, imagem: string, mascara: string, prompt: string) {
+  const corpo = (fidelidade: boolean) => ({
+    model: modelo,
+    instructions: "You edit comic pages. Always answer by calling the image generation tool with the edited image.",
+    input: [{ role: "user", content: [{ type: "input_text", text: prompt }, { type: "input_image", image_url: imagem }] }],
+    tools: [{ type: "image_generation", quality: "high", size: "auto", output_format: "png", input_image_mask: { image_url: mascara }, ...(fidelidade ? { input_fidelity: "high" } : {}) }],
+    tool_choice: { type: "image_generation" },
+  });
+  const enviar = async (fidelidade: boolean) => {
+    let tk = await tokenChatGPT(userId);
+    try { return await responsesStream(tk, corpo(fidelidade)); }
+    catch (err) {
+      if (!/OpenAI \(401\)/.test((err as Error).message)) throw err;
+      tk = await tokenChatGPT(userId, true);
+      return await responsesStream(tk, corpo(fidelidade));
+    }
+  };
+  let r;
+  try { r = await enviar(true); }
+  catch (e) { if (/input_fidelity/i.test((e as Error).message)) r = await enviar(false); else throw e; }
+  if (!r.imagem) throw new Error("A IA de imagem não devolveu imagem (o modelo escolhido pode não ter geração de imagem; tente outro modelo).");
+  return r.imagem;
 }
 
 // ---------- importação direta (botão no comix.to) ----------
@@ -778,7 +870,7 @@ Deno.serve(async (req) => {
           titulo: obra?.titulo || "", glossario: obra?.glossario || "", contexto,
         });
 
-        const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [url.signedUrl]);
+        const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [url.signedUrl], corpo.esforco);
         const baloes = lerBaloes(conteudo);
         await admin.from("paginas").update({
           baloes, modelo, status: "traduzida", erro: null, updated_at: new Date().toISOString(),
@@ -807,7 +899,7 @@ Deno.serve(async (req) => {
       const { data: u2 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.traduzida_path, user.id), 900);
       if (!u1 || !u2) throw new Error("Não consegui abrir as imagens da página.");
       const sistema = promptRevisao({ destino: obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)", glossario: obra?.glossario || "", baloes: (pagina.baloes as any[]) || [] });
-      const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Revise a página traduzida e devolva só o JSON.", [u1.signedUrl, u2.signedUrl]);
+      const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Revise a página traduzida e devolva só o JSON.", [u1.signedUrl, u2.signedUrl], corpo.esforco);
       const r = lerJson(conteudo);
       const problemas = (Array.isArray(r.problemas) ? r.problemas : []).map((p: any) => ({
         balao: Number.isInteger(Number(p.balao)) ? Number(p.balao) : null,
@@ -817,6 +909,24 @@ Deno.serve(async (req) => {
       }));
       const faltando = (Array.isArray(r.faltando) ? r.faltando : []).map(normalizarBalao).filter((b: any) => b.traducao.trim());
       return json({ ok: !!r.ok && !problemas.length && !faltando.length, nota: Number(r.nota) || null, problemas, faltando, modelo });
+    }
+
+    if (acao === "repintar") {
+      const provedor = await provedorDo(user.id);
+      if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexões." }, 400);
+      const imagem = String(corpo.imagem || ""), mascara = String(corpo.mascara || "");
+      if (!/^data:image\/(png|jpeg|webp);base64,/.test(imagem) || !/^data:image\/png;base64,/.test(mascara)) return json({ erro: "Imagem ou máscara inválida." }, 400);
+      if (imagem.length > 14_000_000 || mascara.length > 5_000_000) return json({ erro: "Recorte grande demais." }, 400);
+      const dica = corpo.dica ? `\nThe lettering being removed says: ${String(corpo.dica).slice(0, 300)}` : "";
+      const prompt = PROMPT_REPINTAR + dica;
+      let b64: string;
+      if (provedor === "chatgpt") {
+        const { data: cfg } = await admin.from("configuracoes").select("modelo").eq("user_id", user.id).maybeSingle();
+        b64 = await repintarChatGPT(user.id, String(corpo.modelo || cfg?.modelo || "gpt-5"), imagem, mascara, prompt);
+      } else {
+        b64 = await repintarApi((await chaveDo(user.id))!, imagem, mascara, prompt);
+      }
+      return json({ imagem: `data:image/png;base64,${b64}` });
     }
 
     if (acao === "publicar_capitulo") {

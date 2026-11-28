@@ -1,16 +1,19 @@
 // Monta a página final: apaga o texto original (limpeza), redesenha o fundo e escreve a tradução.
 import { FONTES, familiaCss, fonteDoBalao, carregarFontesUsadas } from "./fontes.js";
 import { limparTexto, analisarTexto } from "./limpeza.js";
+import { analisarBalao, limparBalao, encaixarNaForma } from "./balao.js";
 
 export const TIPOS_BALAO = ["fala", "grito", "pensamento", "narracao", "placa", "sfx"];
-export const MODOS_LIMPEZA = { auto: "Apagar e redesenhar o fundo", caixa: "Cobrir com caixa", nenhuma: "Não apagar" };
+export const MODOS_LIMPEZA = { auto: "Apagar e redesenhar o fundo", ia: "Redesenhar com a IA de imagem", caixa: "Cobrir com caixa", nenhuma: "Não apagar" };
 
-function quebrarLinhas(ctx, texto, larguraMax) {
+// quebrar=false: palavra maior que a linha = não cabe (devolve null) em vez de cortar a palavra.
+function quebrarLinhas(ctx, texto, larguraMax, quebrar = true) {
   const linhas = [];
   for (const paragrafo of String(texto).split(/\n/)) {
     const palavras = paragrafo.split(/\s+/).filter(Boolean);
     let atual = "";
     for (let p of palavras) {
+      if (!quebrar && ctx.measureText(p).width > larguraMax) return null;
       while (ctx.measureText(p).width > larguraMax && p.length > 1) {
         let i = p.length - 1;
         while (i > 1 && ctx.measureText(p.slice(0, i) + "-").width > larguraMax) i--;
@@ -33,14 +36,19 @@ function fonteCanvas(nome, tam) {
 }
 
 // Acha o maior tamanho de letra que cabe na caixa. minimo = menor tamanho aceitável.
+// Primeiro tenta sem cortar palavras; só corta palavra se não houver outro jeito.
 export function ajustarTexto(ctx, texto, w, h, nomeFonte, escala = 1, minimo = 8) {
   const max = Math.max(minimo, Math.min(h * 0.6, w * 0.4) * escala);
   let tam = max, linhas = [], coube = false;
-  for (; tam >= minimo; tam -= Math.max(0.5, tam * 0.05)) {
-    ctx.font = fonteCanvas(nomeFonte, tam);
-    linhas = quebrarLinhas(ctx, texto, w);
-    const largura = Math.max(...linhas.map((l) => ctx.measureText(l).width));
-    if (linhas.length * tam * 1.12 <= h && largura <= w + 0.5) { coube = true; break; }
+  for (const quebrar of [false, true]) {
+    for (tam = max; tam >= minimo; tam -= Math.max(0.5, tam * 0.05)) {
+      ctx.font = fonteCanvas(nomeFonte, tam);
+      linhas = quebrarLinhas(ctx, texto, w, quebrar);
+      if (!linhas) continue;
+      const largura = Math.max(...linhas.map((l) => ctx.measureText(l).width));
+      if (linhas.length * tam * 1.12 <= h && largura <= w + 0.5) { coube = true; break; }
+    }
+    if (coube) break;
   }
   if (!coube) {
     tam = minimo;
@@ -87,10 +95,36 @@ export async function renderizar(img, baloes, opcoes = {}) {
   ctx.drawImage(img, 0, 0, W, H);
   const relatorio = [];
 
-  // 1) apaga o texto original de todos os balões
-  const infos = baloes.map((b) => {
+  // 0) analisa cada balão na imagem original (formato, cor do fundo, letras) antes de apagar qualquer coisa
+  const geos = baloes.map((b) => {
     const modo = modoLimpeza(b);
-    if (modo === "auto") return limparTexto(ctx, W, H, caixaTexto(b, W, H));
+    if (modo === "nenhuma" || modo === "caixa") return null;
+    return geoDoBalao(img, ctx, W, H, b);
+  });
+
+  // remendos redesenhados pela IA de imagem (guardados no armazenamento)
+  const remendos = await Promise.all(baloes.map(async (b) => {
+    if (!b.repintura?.path || !opcoes.carregarRemendo || modoLimpeza(b) === "nenhuma" || modoLimpeza(b) === "caixa") return null;
+    try { return await opcoes.carregarRemendo(b.repintura.path); } catch { return null; }
+  }));
+
+  // 1) apaga o texto original de todos os balões
+  const infos = baloes.map((b, i) => {
+    const modo = modoLimpeza(b);
+    const geo = geos[i];
+    if (remendos[i]) {
+      const r = b.repintura;
+      ctx.drawImage(remendos[i], r.x, r.y, r.w, r.h);
+      return { fundo: geo?.cor || [255, 255, 255], parcela: 0.3, repintado: true, restos: 0 };
+    }
+    if ((modo === "auto" || modo === "ia") && geo?.liso && geo.nBuracos) {
+      limparBalao(ctx, geo);
+      return { fundo: geo.cor, parcela: 1, liso: true, restos: 0 };
+    }
+    if (modo === "auto" || modo === "ia") {
+      const r = limparTexto(ctx, W, H, caixaTexto(b, W, H));
+      return r ? { ...r, arte: !geo?.liso } : r;
+    }
     if (modo === "caixa") {
       const { x, y, w, h } = px(b, W, H);
       const t = caixaTexto(b, W, H);
@@ -112,14 +146,41 @@ export async function renderizar(img, baloes, opcoes = {}) {
   baloes.forEach((b, i) => {
     const texto = opcoes.maiusculas ? String(b.traducao || "").toUpperCase() : String(b.traducao || "");
     const info = infos[i];
-    const item = { indice: i, restos: info?.restos || 0, coube: true, tamanho: 0, vazio: !texto.trim() };
+    const item = { indice: i, restos: info?.restos || 0, coube: true, tamanho: 0, vazio: !texto.trim(), arte: !!info?.arte, repintado: !!info?.repintado };
     relatorio.push(item);
     if (!texto.trim() || opcoes.semTexto) return;
-    const { x, y, w, h } = px(b, W, H);
+    let { x, y, w, h } = px(b, W, H);
     const nome = fonteDoBalao(b, opcoes.fontePadrao);
     const destaque = b.tipo === "sfx" || b.tipo === "grito";
     const margem = destaque ? 0.98 : 0.9;
-    const { tam, linhas, coube } = ajustarTexto(ctx, texto, w * margem, h * margem, nome, b.escala || 1, minimo);
+    const geo = geos[i];
+    // balão fechado: o texto segue o formato do balão (não passa da borda nem dos espinhos)
+    let forma = null;
+    if (geo?.liso && geo.fechado && geo.forma && !b.livre) {
+      forma = encaixarNaForma(ctx, texto, geo.forma, (t) => fonteCanvas(nome, t), b.escala || 1, minimo);
+    }
+    let tam, linhas, coube;
+    if (forma) {
+      ({ tam } = forma); coube = true;
+      linhas = forma.linhas;
+    } else {
+      if (geo?.liso && geo.fechado && !b.livre) {
+        // não coube no formato: usa o retângulo de dentro do balão, nunca fora dele
+        const ci = geo.caixaInterior, f = geo.forma?.folga || 4;
+        x = ci.x + f; y = ci.y + f; w = Math.max(8, ci.w - 2 * f); h = Math.max(8, ci.h - 2 * f);
+      } else {
+        // caixa estreita demais (IA errou): alarga até caber a palavra mais longa num tamanho legível
+        ctx.font = fonteCanvas(nome, minimo * 1.5);
+        const maior = Math.max(...texto.split(/\s+/).map((p) => ctx.measureText(p).width));
+        if (w * margem < maior) { const nw = Math.min(W, maior / margem + 4); x = Math.max(0, Math.min(W - nw, x + w / 2 - nw / 2)); w = nw; }
+        if (h * margem < minimo * 1.5 * 1.2) { const nh = Math.min(H, (minimo * 1.5 * 1.2) / margem + 2); y = Math.max(0, Math.min(H - nh, y + h / 2 - nh / 2)); h = nh; }
+      }
+      const aj = ajustarTexto(ctx, texto, w * margem, h * margem, nome, b.escala || 1, minimo);
+      tam = aj.tam; coube = aj.coube;
+      const al = aj.tam * 1.12;
+      const inicio = y + h / 2 - ((aj.linhas.length - 1) * al) / 2;
+      linhas = aj.linhas.map((t, k) => ({ texto: t, x: x + w / 2, y: inicio + k * al }));
+    }
     item.coube = coube; item.tamanho = Math.round(tam);
     ctx.font = fonteCanvas(nome, tam);
     // cor automática: texto claro em fundo escuro
@@ -127,23 +188,46 @@ export async function renderizar(img, baloes, opcoes = {}) {
     const lum = 0.299 * fundo[0] + 0.587 * fundo[1] + 0.114 * fundo[2];
     const corTexto = b.cor_texto || (lum < 110 ? "#ffffff" : "#111111");
     const corContorno = lum < 110 ? "#000000" : "#ffffff";
-    const alturaLinha = tam * 1.12;
-    const inicio = y + h / 2 - ((linhas.length - 1) * alturaLinha) / 2;
-    const contorno = destaque || modoLimpeza(b) === "nenhuma" || (info && info.parcela < 0.5);
-    linhas.forEach((linha, k) => {
-      const ly = inicio + k * alturaLinha;
+    const contorno = destaque || modoLimpeza(b) === "nenhuma" || (info && (info.parcela < 0.5 || info.repintado));
+    linhas.forEach((l) => {
       if (contorno) {
         ctx.lineJoin = "round";
         ctx.lineWidth = Math.max(2, tam * (destaque ? 0.22 : 0.16));
         ctx.strokeStyle = corContorno;
-        ctx.strokeText(linha, x + w / 2, ly);
+        ctx.strokeText(l.texto, l.x, l.y);
       }
       ctx.fillStyle = corTexto;
-      ctx.fillText(linha, x + w / 2, ly);
+      ctx.fillText(l.texto, l.x, l.y);
     });
   });
   c.relatorio = relatorio;
   return c;
+}
+
+// A análise do balão só depende da imagem original e das caixas: guarda para não refazer a cada redesenho.
+const cacheGeo = new WeakMap();
+function geoDoBalao(img, ctx, W, H, b) {
+  const t = caixaTexto(b, W, H), a = px(b, W, H);
+  const chave = [t.x, t.y, t.w, t.h, a.x, a.y, a.w, a.h].map(Math.round).join(",");
+  let m = cacheGeo.get(img);
+  if (!m) { m = new Map(); cacheGeo.set(img, m); }
+  if (!m.has(chave)) {
+    let g = null;
+    try { g = analisarBalao(ctx, W, H, t, a); } catch { g = null; }
+    if (m.size > 300) m.clear();
+    m.set(chave, g);
+  }
+  return m.get(chave);
+}
+
+// Para cada balão: "liso" (fundo de cor única: o site apaga bem sozinho) ou "arte" (texto sobre o desenho).
+export function fundosDosBaloes(img, baloes) {
+  const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, W, H);
+  return baloes.map((b) => (geoDoBalao(img, ctx, W, H, b)?.liso ? "liso" : "arte"));
 }
 
 // Depois da IA: ajusta cada balão às letras de verdade da imagem.
@@ -158,10 +242,24 @@ export function refinarBaloes(img, baloes) {
   return baloes.map((b0) => {
     const b = { ...b0 };
     if (modoLimpeza(b) === "nenhuma") return b;
+    const pct = (v, T) => Math.round((v / T) * 10000) / 100;
+    // balão liso detectado: caixa do texto = letras de verdade; área = interior do balão
+    let geo = null;
+    try { geo = analisarBalao(ctx, W, H, caixaTexto(b, W, H), px(b, W, H)); } catch { geo = null; }
+    if (geo?.liso && geo.caixaTexto) {
+      const t = geo.caixaTexto;
+      b.tx = pct(t.x, W); b.ty = pct(t.y, H); b.tw = pct(t.w, W); b.th = pct(t.h, H);
+      if (geo.fechado) {
+        const ci = geo.caixaInterior;
+        b.x = pct(ci.x, W); b.y = pct(ci.y, H); b.w = pct(ci.w, W); b.h = pct(ci.h, H);
+      }
+      b.fundo_detectado = "liso";
+      return b;
+    }
+    b.fundo_detectado = "arte";
     const a = analisarTexto(ctx, W, H, caixaTexto(b, W, H));
     if (!a?.uniao) return b;
     const u = a.uniao;
-    const pct = (v, T) => Math.round((v / T) * 10000) / 100;
     b.tx = pct(u.x, W); b.ty = pct(u.y, H); b.tw = pct(u.w, W); b.th = pct(u.h, H);
     // área da tradução: no mínimo o texto original com uma folga
     const L = px(b, W, H);
