@@ -313,3 +313,13 @@ details.cartao[open] summary { margin-bottom: 10px; }
 @keyframes girar { to { transform: rotate(360deg); } }
 .pagina .status.parou { background: var(--destaque); color: #fff; }
 .tarefa:not([hidden]) ~ .toast { bottom: 72px; }
+
+/* fila de capítulos */
+.fila-painel { position: fixed; inset: 0; z-index: 70; background: rgba(0,0,0,.55); display: flex; align-items: flex-end; justify-content: center; padding: 12px; }
+.fila-painel[hidden] { display: none; }
+.fila-caixa { width: min(560px, 100%); max-height: 70vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; margin-bottom: 64px; }
+.fila-lista { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; }
+.fila-lista li { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 14px; }
+.fila-lista .rodando { color: var(--amarelo); font-weight: 700; }
+.acoes-fila { display: flex; gap: 10px; flex: none; }
+.tarefa #tarefaGiro[hidden] { display: none; }

@@ -3,6 +3,7 @@ import { SUPABASE_URL, SUPABASE_KEY, BUCKET } from "./config.js";
 import { renderizar, canvasParaBlob, refinarBaloes, modoLimpeza, fundosDosBaloes, TIPOS_BALAO, MODOS_LIMPEZA } from "./render.js";
 import { chaveRepintura, prepararRepintura, montarRemendo } from "./repintura.js";
 import { ALINHAMENTOS, CONTORNOS, CAMPOS_ESTILO, estimarRotacao } from "./texto.js";
+import { corteEntre, empilhar, dividirBaloes, precisaVizinhas, montarQuadro, recortarPagina, paraVizinha } from "./costura.js";
 import { opcoesFontes, fonteDoBalao, carregarFonte } from "./fontes.js";
 import { analisarArquivos, prepararImagem, obraDoHtml, normalizarObraComix, decodificar, bookmarklet } from "./importar.js";
 import "./comix-core.js"; // Zip e salvarArquivo (globalThis.TDOCore)
@@ -55,12 +56,12 @@ async function rodarTarefa(titulo, fn) {
   if (tarefaAtual) { aviso(`Espere terminar: ${tarefaAtual.titulo}.`, "erro"); return null; }
   const t = { titulo, parar: false };
   tarefaAtual = t;
-  const caixa = $("#tarefa"), texto = $("#tarefaTexto"), btn = $("#tarefaParar");
-  t.mostrar = (msg) => { texto.textContent = `${titulo}: ${msg}`; };
+  const texto = $("#tarefaTexto"), btn = $("#tarefaParar");
+  t.mostrar = (msg) => { t.msg = msg; texto.textContent = `${titulo}: ${msg}`; };
   t.mostrar("começando…");
   btn.disabled = false; btn.textContent = "⏹ Parar";
-  btn.onclick = () => { t.parar = true; btn.disabled = true; btn.textContent = "Parando…"; t.mostrar("parando depois das páginas em andamento…"); };
-  caixa.hidden = false;
+  btn.onclick = () => { t.parar = true; filaPausada = true; btn.disabled = true; btn.textContent = "Parando…"; t.mostrar("parando depois das páginas em andamento…"); };
+  atualizarPilula();
   let trava = null;
   const pegarTrava = async () => {
     try { if ("wakeLock" in navigator && document.visibilityState === "visible" && !trava) { trava = await navigator.wakeLock.request("screen"); trava.addEventListener?.("release", () => (trava = null)); } } catch { trava = null; }
@@ -76,9 +77,131 @@ async function rodarTarefa(titulo, fn) {
     window.removeEventListener("beforeunload", naoSair);
     try { await trava?.release(); } catch { /* já solta */ }
     tarefaAtual = null;
-    caixa.hidden = true;
+    atualizarPilula();
   }
 }
+
+// ---------- fila de capítulos ----------
+// Cada capítulo pedido entra na fila e espera o anterior terminar. A fila fica guardada no aparelho:
+// se o site fechar, ela aparece parada na volta, com "Continuar".
+const FILA_CHAVE = "tdo_fila";
+let fila = [];
+try { fila = JSON.parse(localStorage.getItem(FILA_CHAVE) || "[]").filter((x) => x && x.capId); } catch { fila = []; }
+let filaRodando = false, filaPausada = fila.length > 0;
+const salvarFila = () => { try { localStorage.setItem(FILA_CHAVE, JSON.stringify(fila)); } catch { /* sem espaço */ } };
+const NOME_ACAO = { traduzir: "Traduzir", revisar: "Revisar" };
+
+function adicionarFila(item) {
+  const igual = fila.findIndex((x) => x.capId === item.capId && x.tipo === item.tipo);
+  if (igual >= 0) { aviso(`Esse capítulo já está na fila (posição ${igual + 1}).`); return; }
+  fila.push({ ...item, uid: usuario?.id, id: Math.random().toString(36).slice(2, 9), quando: Date.now() });
+  salvarFila();
+  const pos = fila.length;
+  if (filaRodando || tarefaAtual) aviso(`Na fila: posição ${pos}. Começa quando terminar o que está sendo feito.`);
+  if (!tarefaAtual) filaPausada = false;
+  atualizarPilula();
+  processarFila();
+}
+
+async function processarFila() {
+  if (filaRodando || filaPausada || !usuario) return;
+  filaRodando = true;
+  try {
+    while (fila.length && !filaPausada) {
+      const item = fila[0];
+      let r = null;
+      try { r = await rodarTarefa(item.titulo, (tarefa) => executarItemFila(item, tarefa)); }
+      catch (e) { r = { erro: e.message }; aviso(`${item.titulo}: ${e.message}`, "erro"); }
+      if (r?.parou) { // fica na frente: "Continuar" retoma de onde parou
+        filaPausada = true;
+        aviso(`Parado (${r.feitas || 0} página(s) feitas). A fila ficou guardada: toque em ▶ Continuar para seguir.`);
+        break;
+      }
+      fila = fila.filter((x) => x.id !== item.id); salvarFila();
+      if (r?.parado) { filaPausada = true; aviso(r.parado, "erro"); break; }
+      avisarFila({ capId: item.capId, fim: true });
+    }
+    if (!fila.length && !filaPausada) aviso("Fila concluída! ✔");
+  } finally { filaRodando = false; atualizarPilula(); }
+}
+
+const avisarFila = (detalhe) => window.dispatchEvent(new CustomEvent("tdo-fila", { detail: detalhe }));
+
+async function executarItemFila(item, tarefa) {
+  const cap = checar(await sb.from("capitulos").select("*, obras(*)").eq("id", item.capId).maybeSingle());
+  if (!cap) return { feitas: 0, erros: 0 }; // capítulo apagado: só sai da fila
+  const obra = cap.obras;
+  const paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", cap.id).order("ordem"));
+  const prog = (f, t, e, rot) => {
+    const msg = `${rot} ${f}/${t} páginas${e ? ` · ${e} com erro` : ""}`;
+    tarefa.mostrar(msg);
+    avisarFila({ capId: cap.id, f, t, e, msg });
+  };
+  let r;
+  if (item.tipo === "revisar") {
+    const lista = paginas.filter((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (item.incluirRevisadas && p.status === "revisada"));
+    r = await revisarLote(lista, obra, item.modelo, (f, t, e) => prog(f, t, e, "revisando"), { tarefa });
+  } else {
+    const lista = paginas.filter((p) => item.refazer || !PRONTAS.includes(p.status));
+    r = lista.length ? await traduzirLote(lista, obra, item.modelo, (f, t, e) => prog(f, t, e, "traduzindo"), { revisar: item.revisar, refazer: item.refazer, tarefa }) : { feitas: 0, erros: 0 };
+  }
+  // terminou o capítulo inteiro: manda só o capítulo para a obra que já está no Better Mangá
+  if (item.enviarBM && !r.parou && !r.parado && obra.bettermanga_serie) {
+    const agora = checar(await sb.from("paginas").select("status").eq("capitulo_id", cap.id));
+    if (agora.length && agora.every((p) => PRONTAS.includes(p.status))) {
+      tarefa.mostrar("enviando ao Better Mangá…");
+      try {
+        const e = await chamar("bettermanga_enviar_capitulo", { capitulo_id: cap.id, publicar: item.publicar !== false, substituir: true });
+        if (e.ok === false) aviso(`Cap. ${Number(cap.numero)}: não enviado, faltam páginas.`, "erro");
+        else aviso(`Cap. ${Number(cap.numero)} enviado ao Better Mangá ✔`);
+      } catch (e) { aviso(`Better Mangá (cap. ${Number(cap.numero)}): ${e.message}`, "erro"); }
+    } else aviso(`Cap. ${Number(cap.numero)} não foi enviado ao Better Mangá: tem página sem tradução.`, "erro");
+  }
+  return r;
+}
+
+function atualizarPilula() {
+  const caixa = $("#tarefa");
+  if (!caixa) return;
+  const espera = fila.length - (tarefaAtual ? 1 : 0);
+  caixa.hidden = !tarefaAtual && !fila.length;
+  $("#tarefaGiro").hidden = !tarefaAtual;
+  $("#tarefaQtd").textContent = fila.length ? String(fila.length) : "";
+  $("#tarefaFila").hidden = !fila.length;
+  const parar = $("#tarefaParar");
+  if (!tarefaAtual && fila.length) {
+    $("#tarefaTexto").textContent = `Fila parada: ${fila.length} capítulo(s)`;
+    parar.disabled = false; parar.textContent = "▶ Continuar";
+    parar.onclick = () => { filaPausada = false; processarFila(); };
+  } else if (tarefaAtual && espera > 0) {
+    $("#tarefaTexto").textContent = `${tarefaAtual.titulo}: ${tarefaAtual.msg || "…"} · +${espera} na fila`;
+  }
+  if (!$("#filaPainel").hidden) desenharPainelFila();
+}
+
+function desenharPainelFila() {
+  const painel = $("#filaPainel");
+  painel.replaceChildren(h("div", { class: "fila-caixa cartao" },
+    h("div", { class: "linha entre" }, h("b", {}, `Fila (${fila.length})`), h("button", { class: "link", onclick: () => (painel.hidden = true) }, "fechar")),
+    fila.length ? h("ol", { class: "fila-lista" }, fila.map((x, k) => {
+      const rodando = k === 0 && tarefaAtual;
+      const tirar = h("button", { class: "link perigo", type: "button" }, "tirar");
+      tirar.onclick = () => { fila = fila.filter((y) => y.id !== x.id); salvarFila(); atualizarPilula(); };
+      const subir = h("button", { class: "link", type: "button", title: "Passar para a frente" }, "↑");
+      subir.onclick = () => { const i = fila.indexOf(x); if (i > (tarefaAtual ? 1 : 0)) { [fila[i - 1], fila[i]] = [fila[i], fila[i - 1]]; salvarFila(); atualizarPilula(); } };
+      return h("li", {}, h("span", {}, `${NOME_ACAO[x.tipo] || x.tipo}: `, h("a", { href: `#/capitulo/${x.capId}` }, x.titulo),
+        rodando ? h("small", { class: "rodando" }, " — agora") : "", x.enviarBM ? h("small", {}, " · envia ao Better Mangá") : ""),
+        rodando ? "" : h("span", { class: "acoes-fila" }, k > (tarefaAtual ? 1 : 0) ? subir : "", tirar));
+    })) : h("p", { class: "sub" }, "A fila está vazia."),
+    fila.length && !tarefaAtual ? h("div", { class: "linha" },
+      h("button", { class: "btn primario", onclick: () => { painel.hidden = true; filaPausada = false; processarFila(); } }, "▶ Continuar a fila"),
+      h("button", { class: "btn perigo", onclick: () => { if (confirm("Esvaziar a fila?")) { fila = []; salvarFila(); atualizarPilula(); painel.hidden = true; } } }, "Esvaziar")) : null));
+}
+document.addEventListener("click", (ev) => {
+  if (ev.target.closest?.("#tarefaFila")) { const p = $("#filaPainel"); p.hidden = !p.hidden; if (!p.hidden) desenharPainelFila(); }
+  else if (ev.target.id === "filaPainel") ev.target.hidden = true;
+});
+
 // Página que ficou "Traduzindo…" porque a tradução foi interrompida (tela apagou, aba fechou).
 const interrompida = (p) => p.status === "traduzindo" && Date.now() - Date.parse(p.updated_at || 0) > 8 * 60 * 1000;
 const rotuloStatus = (p) => (interrompida(p) ? "Interrompida" : STATUS[p.status] || p.status);
@@ -518,10 +641,10 @@ function seletorModelo(atual) {
 // Pede a tradução à IA. Página longa (webtoon) vai em trechos que se sobrepõem — inteira, a imagem seria
 // encolhida e as letras ficariam pequenas demais para a IA ler e posicionar direito.
 const PROPORCAO_LONGA = 2.3;
-async function traduzirComIA(pagina, obra, modelo, img, aoPasso) {
-  const W = img.naturalWidth, H = img.naturalHeight;
+async function traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar = true, sempreTrechos = false } = {}) {
+  const W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
   let r;
-  if (H / W <= PROPORCAO_LONGA) r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
+  if (H / W <= PROPORCAO_LONGA && !sempreTrechos) r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
   else {
     const alto = Math.round(W * 1.6), passo = Math.round(W * 1.2);
     const trechos = [];
@@ -563,7 +686,7 @@ async function traduzirComIA(pagina, obra, modelo, img, aoPasso) {
     for (const b of todos.sort((a, c) => c._margem - a._margem)) if (!ficam.some((f) => sobrepoe(f, b) > 0.35)) ficam.push(b);
     ficam.sort((a, c) => a.ty - c.ty || a.tx - c.tx);
     const baloes = ficam.map(({ _margem, ...b }) => b);
-    checar(await sb.from("paginas").update({ baloes, modelo: modeloUsado, status: "traduzida", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id));
+    if (gravar) checar(await sb.from("paginas").update({ baloes, modelo: modeloUsado, status: "traduzida", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id));
     r = { baloes, termos, modelo: modeloUsado };
   }
   await aprenderTermos(obra, r.termos).catch(() => {});
@@ -612,7 +735,7 @@ async function repintarArte(pagina, obra, modelo, baloes, img, { aoPasso, forcar
   const fila = [];
   baloes.forEach((b, i) => {
     const modo = modoLimpeza(b);
-    if (modo === "nenhuma" || modo === "caixa") return;
+    if (modo === "nenhuma" || modo === "caixa" || b.costura) return;
     if (!String(b.original || "").trim() && !forcar.includes(i)) return;
     const quer = modo === "ia" || (ligado && modo === "auto" && fundos[i] === "arte") || forcar.includes(i);
     if (!quer) return;
@@ -647,6 +770,73 @@ async function repintarArte(pagina, obra, modelo, baloes, img, { aoPasso, forcar
   return falhas;
 }
 
+// ---------- balão cortado entre páginas ----------
+// Originais das páginas vizinhas (guarda as últimas usadas: o editor e a revisão desenham várias vezes).
+const cacheOriginais = new Map();
+function originalEmCache(path) {
+  if (!cacheOriginais.has(path)) {
+    const p = carregarImagem(path);
+    p.catch(() => cacheOriginais.delete(path));
+    cacheOriginais.set(path, p);
+    while (cacheOriginais.size > 6) {
+      const [k, v] = cacheOriginais.entries().next().value;
+      cacheOriginais.delete(k); v.then((im) => URL.revokeObjectURL(im.src)).catch(() => {});
+    }
+  }
+  return cacheOriginais.get(path);
+}
+async function linhasVizinhas(pagina) {
+  const rows = checar(await sb.from("paginas").select("*").eq("capitulo_id", pagina.capitulo_id).in("ordem", [pagina.ordem - 1, pagina.ordem + 1]));
+  return { cima: rows.find((r) => r.ordem === pagina.ordem - 1) || null, baixo: rows.find((r) => r.ordem === pagina.ordem + 1) || null };
+}
+// Desenha a página; se algum balão continua na página vizinha, monta as duas juntas para ele sair inteiro.
+async function renderizarPagina(pagina, img, baloes, obra, maiusculas, vizinhas = null) {
+  const prec = precisaVizinhas(baloes);
+  let cima = null, baixo = null;
+  if (prec.cima || prec.baixo) {
+    let v = vizinhas;
+    if (!v || (prec.cima && v.cima === undefined) || (prec.baixo && v.baixo === undefined)) {
+      const rows = await linhasVizinhas(pagina);
+      v = {
+        cima: prec.cima && rows.cima ? await originalEmCache(rows.cima.original_path).catch(() => null) : null,
+        baixo: prec.baixo && rows.baixo ? await originalEmCache(rows.baixo.original_path).catch(() => null) : null,
+      };
+    }
+    cima = prec.cima ? v.cima || null : null;
+    baixo = prec.baixo ? v.baixo || null : null;
+  }
+  const q = montarQuadro(img, baloes, { cima, baixo });
+  const canvas = await renderizar(q.fonte, q.baloes, opcoesRender(obra, maiusculas));
+  return recortarPagina(canvas, q);
+}
+
+// Depois de mexer numa página, leva as mudanças dos balões cortados para a parte deles na página vizinha.
+async function sincronizarCostura(pagina, baloes, obra, img) {
+  const meus = baloes.filter((b) => b.costura);
+  const rows = await linhasVizinhas(pagina);
+  const W = img.naturalWidth || img.width, hEsta = img.naturalHeight || img.height;
+  for (const [row, emBaixo] of [[rows.cima, false], [rows.baixo, true]]) {
+    if (!row || !(row.baloes || []).some((b) => b.costura)) continue;
+    const imgV = await originalEmCache(row.original_path);
+    const hV = (imgV.naturalHeight || imgV.height) * (W / (imgV.naturalWidth || imgV.width));
+    let mudou = false;
+    const novos = [];
+    for (const b of row.baloes || []) {
+      if (!b.costura) { novos.push(b); continue; }
+      const meu = meus.find((x) => x.costura === b.costura);
+      const prec = precisaVizinhas([b]);
+      const apontaParaMim = emBaixo ? prec.cima : prec.baixo;
+      if (!meu) { if (apontaParaMim) mudou = true; else novos.push(b); continue; } // apagado aqui: some lá também
+      const conv = { ...paraVizinha(meu, hEsta, hV, emBaixo), repintura: b.repintura || null };
+      if (!conv.repintura) delete conv.repintura;
+      const igual = (a, c) => JSON.stringify(a, (k, v) => (typeof v === "number" ? Math.round(v * 100) / 100 : v)) === JSON.stringify(c, (k, v) => (typeof v === "number" ? Math.round(v * 100) / 100 : v));
+      if (!igual(conv, b)) mudou = true;
+      novos.push(conv);
+    }
+    if (mudou) await salvarImagemTraduzida({ ...row, baloes: novos }, obra, { img: imgV, status: row.status });
+  }
+}
+
 // Formato da imagem final: WebP (~40% menor que JPEG na mesma qualidade: carrega mais rápido no
 // Better Mangá e gasta menos do tráfego do plano grátis). JPEG se o navegador não gerar WebP.
 let formatoCache = null;
@@ -659,9 +849,9 @@ function formatoSaida() {
 }
 
 // Gera a imagem final, guarda no armazenamento e atualiza a página no banco.
-async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, revisao } = {}) {
+async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, revisao, vizinhas = null } = {}) {
   const img = imgPronta || await carregarImagem(pagina.original_path);
-  const canvas = await renderizar(img, pagina.baloes || [], opcoesRender(obra, pagina.maiusculas));
+  const canvas = await renderizarPagina(pagina, img, pagina.baloes || [], obra, pagina.maiusculas, vizinhas);
   if (!imgPronta) URL.revokeObjectURL(img.src);
   const fmt = formatoSaida();
   const blob = await canvasParaBlob(canvas, fmt.tipo, fmt.qualidade);
@@ -749,6 +939,7 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
     const status = pendentes.length ? "atencao" : "revisada";
     checar(await sb.from("paginas").update({ status, revisao }).eq("id", pagina.id));
     Object.assign(pagina, { baloes, status, revisao });
+    await sincronizarCostura(pagina, baloes, obra, img).catch(() => {});
     return { status, revisao };
   } finally {
     URL.revokeObjectURL(img.src);
@@ -840,39 +1031,37 @@ async function telaCapitulo(id) {
   const btnRevisar = h("button", { class: "btn" }, "🔍 Revisar tudo");
   const atualizarProgresso = (frac, texto) => { progresso.hidden = false; $("i", progresso).style.width = `${frac * 100}%`; $("small", progresso).textContent = texto; };
   const recarregar = async () => { paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", id).order("ordem")); desenhar(); };
-  const travar = (sim) => { btnTudo.disabled = sim; btnRevisar.disabled = sim; };
 
-  btnTudo.onclick = async () => {
-    const fila = paginas.filter((p) => refazer.checked || !PRONTAS.includes(p.status));
-    if (!fila.length) return aviso("Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
-    travar(true);
-    const r = await rodarTarefa(`Cap. ${Number(cap.numero)}`, (tarefa) => traduzirLote(fila, obra, modelo.value, (f, t, e) => {
-      const msg = `${f}/${t} páginas${e ? ` · ${e} com erro` : ""}`;
-      atualizarProgresso(f / t, msg); tarefa.mostrar(`traduzindo ${msg}`); recarregar();
-    }, { revisar: revisarDepois.checked, refazer: refazer.checked, tarefa }));
-    if (document.body.contains(grade)) await recarregar();
-    travar(false);
-    if (!r) return;
-    if (r.parado) aviso(r.parado, "erro");
-    else if (r.parou) aviso(`Parado: ${r.feitas} página(s) feitas. Toque em “Traduzir tudo” para continuar de onde parou.`);
-    else aviso(r.erros ? `Concluído com ${r.erros} erro(s). Abra as páginas marcadas para ver.` : "Capítulo traduzido e salvo!", r.erros ? "erro" : "");
+  // envio automático ao Better Mangá (só aparece se a obra já está lá: aí vai só o capítulo)
+  const enviarBM = h("input", { type: "checkbox", checked: !!obra.bettermanga_serie });
+  const tituloFila = `${obra.titulo} — Cap. ${Number(cap.numero)}`;
+  btnTudo.onclick = () => {
+    const pendentes = paginas.filter((p) => refazer.checked || !PRONTAS.includes(p.status));
+    if (!pendentes.length && !(enviarBM.checked && obra.bettermanga_serie)) return aviso("Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
+    adicionarFila({ tipo: "traduzir", capId: id, obraId: obra.id, titulo: tituloFila, modelo: modelo.value, revisar: revisarDepois.checked, refazer: refazer.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie });
+    mostrarNaFila();
   };
-
-  btnRevisar.onclick = async () => {
-    const fila = paginas.filter((p) => PRONTAS.includes(p.status) || p.status === "traduzida");
-    if (!fila.length) return aviso("Nenhuma página traduzida para revisar.");
-    travar(true);
-    const r = await rodarTarefa(`Revisão cap. ${Number(cap.numero)}`, (tarefa) => revisarLote(fila, obra, modelo.value, (f, t, e) => {
-      atualizarProgresso(f / t, `Revisando ${f}/${t}${e ? ` · ${e} com erro` : ""}`); recarregar();
-    }, { tarefa }));
-    if (document.body.contains(grade)) await recarregar();
-    travar(false);
-    if (!r) return;
-    const atencao = paginas.filter((p) => p.status === "atencao").length;
-    if (r.parado) aviso(r.parado, "erro");
-    else if (r.parou) aviso(`Revisão parada: ${r.feitas} página(s) revisadas.`);
-    else aviso(atencao ? `Revisão feita: ${atencao} página(s) precisam da sua olhada (marcadas com ⚠).` : "Revisão feita: tudo certo!", atencao ? "erro" : "");
+  btnRevisar.onclick = () => {
+    if (!paginas.some((p) => PRONTAS.includes(p.status) || p.status === "traduzida")) return aviso("Nenhuma página traduzida para revisar.");
+    adicionarFila({ tipo: "revisar", capId: id, obraId: obra.id, titulo: tituloFila, modelo: modelo.value, incluirRevisadas: true });
+    mostrarNaFila();
   };
+  // andamento vindo da fila (funciona mesmo se você sair e voltar para esta tela)
+  const mostrarNaFila = () => {
+    const pos = fila.findIndex((x) => x.capId === id);
+    if (pos > 0 || (pos === 0 && !tarefaAtual)) atualizarProgresso(0, `Na fila: posição ${pos + 1}`);
+  };
+  let ultimaRecarga = 0;
+  const aoFila = async (ev) => {
+    if (!document.body.contains(grade)) return window.removeEventListener("tdo-fila", aoFila);
+    const d = ev.detail || {};
+    if (d.capId !== id) return mostrarNaFila();
+    if (d.msg) atualizarProgresso(d.f / d.t, d.msg);
+    if (d.fim) { atualizarProgresso(1, "Concluído ✔"); await recarregar(); return; }
+    if (Date.now() - ultimaRecarga > 4000) { ultimaRecarga = Date.now(); recarregar(); }
+  };
+  window.addEventListener("tdo-fila", aoFila);
+  mostrarNaFila();
 
   const maisPaginas = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
   const btnMais = h("button", { class: "btn" }, "+ Páginas");
@@ -911,6 +1100,7 @@ async function telaCapitulo(id) {
       h("label", { class: "inline" }, "Modelo", modelo),
       h("label", { class: "inline check" }, refazer, "refazer as já traduzidas"),
       h("label", { class: "inline check" }, revisarDepois, "revisar depois de traduzir"),
+      obra.bettermanga_serie ? h("label", { class: "inline check", title: "A obra já está no Better Mangá: vai só este capítulo" }, enviarBM, "enviar ao Better Mangá quando terminar") : null,
       opcaoRepintar(),
       btnTudo,
       btnRevisar,
@@ -943,6 +1133,21 @@ async function telaPagina(id) {
   const maiusculas = h("input", { type: "checkbox" });
   const btnSalvar = h("button", { class: "btn sucesso" }, "💾 Salvar");
   const etiqueta = h("span", { class: `etiqueta st-${pagina.status}` }, STATUS[pagina.status] || pagina.status);
+
+  // páginas vizinhas (só carregadas se algum balão estiver cortado entre páginas)
+  let vizEditor = null;
+  async function vizinhasEditor() {
+    const prec = precisaVizinhas(baloes);
+    if (!prec.cima && !prec.baixo) return null;
+    if (!vizEditor) {
+      const rows = await linhasVizinhas(pagina);
+      vizEditor = {
+        cima: rows.cima ? await originalEmCache(rows.cima.original_path).catch(() => null) : null,
+        baixo: rows.baixo ? await originalEmCache(rows.baixo.original_path).catch(() => null) : null,
+      };
+    }
+    return vizEditor;
+  }
 
   // ----- desfazer / refazer -----
   const pilhaDesfazer = [], pilhaRefazer = [];
@@ -988,7 +1193,7 @@ async function telaPagina(id) {
   let pedido = 0, timer = null;
   async function redesenhar() {
     const meu = ++pedido;
-    const c = verOriginal ? null : await renderizar(imgOriginal, baloes, opcoesRender(obra, maiusculas.checked));
+    const c = verOriginal ? null : await renderizarPagina(pagina, imgOriginal, baloes, obra, maiusculas.checked, await vizinhasEditor());
     if (meu !== pedido) return;
     const W = imgOriginal.naturalWidth, H = imgOriginal.naturalHeight;
     if (previa.width !== W || previa.height !== H) { previa.width = W; previa.height = H; }
@@ -1056,7 +1261,8 @@ async function telaPagina(id) {
           const pxH = (-(e.clientX - x0) * Math.sin(t) + (e.clientY - y0) * Math.cos(t)) / rect.height * 100;
           b.w = Math.max(2, Math.min(100 - b.x, b0.w + (b.rotacao ? pxW : dx)));
           b.h = Math.max(1, Math.min(100 - b.y, b0.h + (b.rotacao ? pxH : dy)));
-        } else { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = Math.max(0, Math.min(100 - b.h, b0.y + dy)); }
+        } else if (b.costura) { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = b0.y + dy; } // balão cortado pode passar da borda
+        else { b.x = Math.max(0, Math.min(100 - b.w, b0.x + dx)); b.y = Math.max(0, Math.min(100 - b.h, b0.y + dy)); }
         posicionar(div, b);
         b.livre = true; // posição escolhida por você: o texto fica nesta caixa, sem seguir o formato do balão
         marcar(); agendar(250);
@@ -1289,6 +1495,7 @@ async function telaPagina(id) {
     const r = await salvarImagemTraduzida({ ...pagina, baloes, maiusculas: maiusculas.checked }, obra, { img: imgOriginal, status: "salva", revisao: null });
     pagina.baloes = baloes; pagina.status = "salva"; pagina.revisao = null;
     alterado = false; btnSalvar.classList.remove("pulsar");
+    sincronizarCostura(pagina, baloes, obra, imgOriginal).catch((e) => aviso(`Página vizinha: ${e.message}`, "erro"));
     mostrarRevisao(null);
     return r;
   }
@@ -1344,7 +1551,7 @@ async function telaPagina(id) {
 
   const btnBaixar = h("button", { class: "btn" }, "⬇ Baixar");
   btnBaixar.onclick = async () => {
-    const c = await renderizar(imgOriginal, baloes, opcoesRender(obra, maiusculas.checked));
+    const c = await renderizarPagina(pagina, imgOriginal, baloes, obra, maiusculas.checked, await vizinhasEditor());
     const url = URL.createObjectURL(await canvasParaBlob(c));
     const a = h("a", { href: url, download: `${obra.titulo}-cap${Number(cap.numero)}-p${pagina.ordem}.jpg` });
     document.body.append(a); a.click(); a.remove();
@@ -1387,27 +1594,94 @@ const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 const ERRO_FATAL = /OpenAI \(401\)|quota|billing|Conecte sua conta|limite de uso do seu plano|expirou/i;
 
 // Traduz e salva páginas (2 por vez). Para tudo se a conta/chave falhar ou o limite acabar.
+// Páginas ligadas por balão cortado: procura em todo o capítulo (tiras de webtoon) e devolve as
+// unidades de trabalho — página sozinha ou grupo de páginas que vão juntas para a IA.
+async function unidadesDeTrabalho(paginas, aoPasso) {
+  const ids = new Set(paginas.map((p) => p.id));
+  const capId = paginas[0]?.capitulo_id;
+  const todas = capId ? checar(await sb.from("paginas").select("*").eq("capitulo_id", capId).order("ordem")) : [];
+  const sozinhas = () => paginas.map((p) => [p]);
+  if (todas.length < 2) return sozinhas();
+  // só tiras (página bem mais alta que larga) podem ter balão cortado entre imagens
+  let primeira;
+  try { primeira = await carregarImagem(todas[0].original_path); } catch { return sozinhas(); }
+  const alta = primeira.naturalHeight / primeira.naturalWidth >= 1.4;
+  if (!alta) { URL.revokeObjectURL(primeira.src); return sozinhas(); }
+  const ligadas = new Set(); // índice i = página i ligada com a i+1
+  let anterior = primeira;
+  for (let i = 0; i < todas.length - 1; i++) {
+    aoPasso?.(`procurando balões cortados ${i + 1}/${todas.length - 1}`);
+    let prox;
+    try { prox = await carregarImagem(todas[i + 1].original_path); } catch { prox = null; }
+    if (anterior && prox && corteEntre(anterior, prox)) ligadas.add(i);
+    if (anterior) URL.revokeObjectURL(anterior.src);
+    anterior = prox;
+  }
+  if (anterior) URL.revokeObjectURL(anterior.src);
+  const unidades = [];
+  let grupo = [];
+  todas.forEach((p, i) => {
+    grupo.push(p);
+    if (!ligadas.has(i)) { if (grupo.some((g) => ids.has(g.id))) unidades.push(grupo.map((g) => paginas.find((x) => x.id === g.id) || g)); grupo = []; }
+  });
+  return unidades;
+}
+
+// Grupo de páginas com balão cortado: a IA lê as páginas juntas (como uma tira), e cada página
+// fica com a sua parte dos balões.
+async function traduzirGrupo(pags, obra, modelo, aoPasso) {
+  const imgs = [];
+  try {
+    for (const p of pags) imgs.push(await carregarImagem(p.original_path));
+    const tira = empilhar(imgs);
+    const r = await traduzirComIA(pags[0], obra, modelo, tira.canvas, aoPasso, { gravar: false, sempreTrechos: true });
+    const todos = refinarBaloes(tira.canvas, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
+    const porPagina = dividirBaloes(todos, tira);
+    for (let k = 0; k < pags.length; k++) {
+      const p = pags[k], baloes = porPagina[k];
+      let falhas = [];
+      try { falhas = await repintarArte({ ...p, baloes }, obra, modelo, baloes, imgs[k]); }
+      catch (e) { falhas = [{ tipo: "repintura", descricao: e.message }]; }
+      const salvo = await salvarImagemTraduzida({ ...p, baloes }, obra, {
+        img: imgs[k], vizinhas: { cima: imgs[k - 1] || null, baixo: imgs[k + 1] || null },
+        revisao: falhas.length ? { quando: new Date().toISOString(), corrigidos: [], pendentes: falhas } : undefined,
+      });
+      Object.assign(p, { baloes, status: "salva", traduzida_path: salvo.path, modelo: r.modelo });
+    }
+    return r;
+  } finally { imgs.forEach((im) => URL.revokeObjectURL(im.src)); }
+}
+
 async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = false, refazer = false, tarefa = null } = {}) {
-  const tarefas = [...paginas];
+  const unidades = await unidadesDeTrabalho(paginas, (t) => tarefa?.mostrar(t));
+  const total = unidades.reduce((n, u) => n + u.length, 0);
+  const juntas = unidades.filter((u) => u.length > 1).length;
+  if (juntas) aviso(`${juntas} balão(ões) cortado(s) entre páginas: essas páginas vão juntas para a IA.`);
   let feitas = 0, erros = 0, parado = null;
   const trabalhador = async () => {
-    while (tarefas.length && !parado && !tarefa?.parar) {
-      const p = tarefas.shift();
+    while (unidades.length && !parado && !tarefa?.parar) {
+      const u = unidades.shift();
       for (let tentativa = 0; tentativa < 3; tentativa++) {
         try {
-          if (!refazer && p.status === "traduzida" && p.baloes?.length) await salvarImagemTraduzida(p, obra);
-          else Object.assign(p, { baloes: (await traduzirESalvar(p, obra, modelo)).baloes });
-          if (revisar) await revisarPagina(p, obra, modelo);
+          if (u.length > 1) {
+            await traduzirGrupo(u, obra, modelo, (t) => tarefa?.mostrar(`páginas ${u[0].ordem}–${u[u.length - 1].ordem} juntas: ${t}`));
+            if (revisar) for (const p of u) await revisarPagina(p, obra, modelo);
+          } else {
+            const p = u[0];
+            if (!refazer && p.status === "traduzida" && p.baloes?.length) await salvarImagemTraduzida(p, obra);
+            else Object.assign(p, { baloes: (await traduzirESalvar(p, obra, modelo)).baloes });
+            if (revisar) await revisarPagina(p, obra, modelo);
+          }
           break;
         } catch (e) {
           const msg = e.message || "";
-          if (ERRO_FATAL.test(msg)) { parado = msg; erros++; break; }
+          if (ERRO_FATAL.test(msg)) { parado = msg; erros += u.length; break; }
           if (/OpenAI \(429\)|OpenAI \(5\d\d\)/.test(msg) && tentativa < 2) { await espera(15000 * (tentativa + 1)); continue; }
-          erros++; break;
+          erros += u.length; break;
         }
       }
-      feitas++;
-      aoProgresso?.(feitas, paginas.length, erros);
+      feitas += u.length;
+      aoProgresso?.(feitas, total, erros);
     }
   };
   await Promise.all([trabalhador(), trabalhador()]);
@@ -1450,48 +1724,34 @@ function barraProgresso() {
 function painelTraduzirObra(obra, modo = "traduzir") {
   const modelo = seletorModelo(config.modelo);
   const extra = h("input", { type: "checkbox" });
-  const btn = h("button", { class: "btn primario" }, "Começar");
-  const prog = barraProgresso();
-  prog.hidden = true;
-  btn.onclick = () => rodarTarefa(modo === "traduzir" ? `Obra ${obra.titulo}` : `Revisão de ${obra.titulo}`, (tarefa) => executar(tarefa));
-  const executar = async (tarefa) => {
-    btn.disabled = true; prog.hidden = false;
-    const caps = checar(await sb.from("capitulos").select("id, numero").eq("obra_id", obra.id).order("numero"));
-    let total = 0, feitasTotal = 0, errosTotal = 0;
-    const porCap = [];
-    for (const c of caps) {
-      let pgs = checar(await sb.from("paginas").select("*").eq("capitulo_id", c.id).order("ordem"));
-      pgs = modo === "traduzir"
-        ? pgs.filter((p) => !PRONTAS.includes(p.status))
-        : pgs.filter((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (extra.checked && p.status === "revisada"));
-      if (pgs.length) { porCap.push([c, pgs]); total += pgs.length; }
-    }
-    if (!total) { aviso(modo === "traduzir" ? "Nada pendente para traduzir." : "Nada para revisar."); btn.disabled = false; return; }
-    let parou = false;
-    for (const [c, pgs] of porCap) {
-      const prog1 = (f, t, e) => {
-        const msg = `Cap. ${Number(c.numero)} — ${feitasTotal + f}/${total} páginas${errosTotal + e ? ` · ${errosTotal + e} erro(s)` : ""}`;
-        prog.definir((feitasTotal + f) / total, msg); tarefa.mostrar(msg);
-      };
-      const r = modo === "traduzir"
-        ? await traduzirLote(pgs, obra, modelo.value, prog1, { revisar: extra.checked, tarefa })
-        : await revisarLote(pgs, obra, modelo.value, prog1, { tarefa });
-      feitasTotal += r.feitas; errosTotal += r.erros;
-      if (r.parado) { aviso(r.parado, "erro"); break; }
-      if (r.parou) { parou = true; break; }
-    }
-    if (parou) aviso(`Parado: ${feitasTotal} página(s) feitas. Pode continuar depois — só as que faltam são feitas.`);
-    else aviso(errosTotal ? `Terminou com ${errosTotal} erro(s).` : (modo === "traduzir" ? "Obra traduzida!" : "Revisão da obra concluída!"), errosTotal ? "erro" : "");
-    if (location.hash.startsWith(`#/obra/${obra.id}`)) telaObra(obra.id);
+  const enviarBM = h("input", { type: "checkbox", checked: !!obra.bettermanga_serie });
+  const btn = h("button", { class: "btn primario" }, "Colocar na fila");
+  btn.onclick = async () => {
+    const fim = botaoCarregando(btn, "Separando capítulos…");
+    try {
+      const caps = checar(await sb.from("capitulos").select("id, numero, paginas(status)").eq("obra_id", obra.id).order("numero"));
+      const escolhidos = caps.filter((c) => modo === "traduzir"
+        ? c.paginas.some((p) => !PRONTAS.includes(p.status))
+        : c.paginas.some((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (extra.checked && p.status === "revisada")));
+      if (!escolhidos.length) { aviso(modo === "traduzir" ? "Nada pendente para traduzir." : "Nada para revisar."); fim(); return; }
+      for (const c of escolhidos) {
+        adicionarFila(modo === "traduzir"
+          ? { tipo: "traduzir", capId: c.id, obraId: obra.id, titulo: `${obra.titulo} — Cap. ${Number(c.numero)}`, modelo: modelo.value, revisar: extra.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie }
+          : { tipo: "revisar", capId: c.id, obraId: obra.id, titulo: `${obra.titulo} — Cap. ${Number(c.numero)}`, modelo: modelo.value, incluirRevisadas: extra.checked });
+      }
+      aviso(`${escolhidos.length} capítulo(s) na fila, em ordem. Acompanhe pela barra embaixo (☰ mostra a fila).`);
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
   };
   return h("section", { class: "cartao form" },
     h("h2", {}, modo === "traduzir" ? "Traduzir todos os capítulos" : "Revisar a obra inteira"),
     h("p", { class: "sub" }, modo === "traduzir"
-      ? "Traduz e salva todas as páginas ainda não salvas, capítulo por capítulo, em ordem. A tela do celular fica acesa enquanto isso; você pode navegar pelo site, mas não feche a aba."
-      : "A IA compara cada página original com a traduzida, corrige o que achar (texto que sobrou, tradução ruim, texto faltando) e marca com ⚠ o que precisar da sua olhada."),
+      ? "Cada capítulo com página pendente entra na fila e é traduzido um depois do outro, em ordem. A tela do celular fica acesa; pode navegar pelo site, mas não feche a aba."
+      : "Cada capítulo entra na fila. A IA compara cada página original com a traduzida, corrige o que achar e marca com ⚠ o que precisar da sua olhada."),
     h("label", {}, "Modelo", modelo),
     h("label", { class: "check" }, extra, modo === "traduzir" ? "revisar cada página depois de traduzir (mais lento, gasta o dobro)" : "revisar de novo as já revisadas"),
-    btn, prog);
+    modo === "traduzir" && obra.bettermanga_serie ? h("label", { class: "check" }, enviarBM, "enviar cada capítulo ao Better Mangá quando terminar (a obra já está lá: vai só o capítulo)") : null,
+    btn);
 }
 
 // ---------- importar capítulos (CBZ/ZIP) ----------
@@ -2199,11 +2459,28 @@ function formEnvio(caixa, obra, caps, info, capInicial) {
       catch (e) { aviso(e.message, "erro"); }
       fim();
     };
-    topo.append(
-      h("p", { class: "sub" }, "A obra ainda não está no site: vai entrar como obra nova com estes dados (dá para mudar depois no painel de lá)."),
+    const aviso1 = h("p", { class: "sub" }, "Procurando a obra no Better Mangá…");
+    topo.append(aviso1,
       h("details", { class: "juntar" }, h("summary", {}, "A obra já existe no Better Mangá com outro nome? Junte com ela"),
         h("div", { class: "linha" }, campoBusca, btnBuscar), resultados),
       juntarInfo);
+    // se a obra já existe lá com o mesmo nome (ou um dos nomes alternativos), vai só o capítulo
+    const chave = (t) => String(t || "").normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+    const nomes = [obra.titulo, ...String(obra.titulo_alternativo || "").split(/[,;\n]+/)].map(chave).filter((n) => n.length >= 3);
+    (async () => {
+      try {
+        const achadas = new Map();
+        for (const nome of [obra.titulo, ...String(obra.titulo_alternativo || "").split(/[,;\n]+/)].filter(Boolean).slice(0, 4)) {
+          for (const s2 of (await chamar("bettermanga_buscar", { busca: nome.trim().slice(0, 100) })).obras || []) achadas.set(s2.id, s2);
+        }
+        const igual = [...achadas.values()].find((s2) => nomes.includes(chave(s2.titulo)) || (s2.alternativos || []).some?.((a) => nomes.includes(chave(a))));
+        if (igual && !juntarCom) {
+          escolher(igual);
+          aviso1.replaceChildren("✔ Essa obra já está no Better Mangá: ", h("b", {}, igual.titulo), ". Vão só os capítulos (os dados de lá não mudam).");
+          aviso1.className = "estado ok";
+        } else aviso1.textContent = "A obra ainda não está no site: vai entrar como obra nova com estes dados (dá para mudar depois no painel de lá).";
+      } catch { aviso1.textContent = "A obra ainda não está no site: vai entrar como obra nova com estes dados (dá para mudar depois no painel de lá)."; }
+    })();
   }
 
   const ordenados = [...caps].sort((a, b) => Number(a.numero) - Number(b.numero));
@@ -2321,6 +2598,11 @@ sb.auth.onAuthStateChange((evento, sessao) => {
     // fora do callback para não travar o cliente do Supabase
     setTimeout(async () => {
       if (usuario) await carregarConfig().catch(() => {});
+      // fila de outra conta não vale aqui
+      const antes = fila.length;
+      fila = usuario ? fila.filter((x) => !x.uid || x.uid === usuario.id) : fila;
+      if (fila.length !== antes) salvarFila();
+      if (!usuario) $("#tarefa").hidden = true; else atualizarPilula();
       rotear();
     }, 0);
   }

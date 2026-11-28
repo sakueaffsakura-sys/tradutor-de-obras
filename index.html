@@ -20,7 +20,8 @@
     </nav>
   </header>
   <main id="app"><div class="carregando">Carregando…</div></main>
-  <div id="tarefa" class="tarefa" hidden><span class="giro-tarefa"></span><span id="tarefaTexto"></span><button class="btn mini" id="tarefaParar" type="button">⏹ Parar</button></div>
+  <div id="tarefa" class="tarefa" hidden><span class="giro-tarefa" id="tarefaGiro"></span><span id="tarefaTexto"></span><button class="btn mini" id="tarefaFila" type="button" title="Ver a fila">☰ <span id="tarefaQtd"></span></button><button class="btn mini" id="tarefaParar" type="button">⏹ Parar</button></div>
+  <div id="filaPainel" class="fila-painel" hidden></div>
   <div id="toast" class="toast" hidden></div>
   <script type="module" src="js/app.js"></script>
 </body>
