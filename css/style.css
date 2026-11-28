@@ -303,3 +303,13 @@ details.cartao[open] summary { margin-bottom: 10px; }
 .campo-estilo input[type=range] { width: 100%; padding: 0; }
 .campo-estilo input.num { padding: 3px 4px; font-size: 12px; width: 58px; }
 .linha-estilo input[type=color] { width: 40px; height: 28px; padding: 0; border-radius: 6px; }
+
+/* tarefa longa em andamento (em qualquer tela) */
+.tarefa { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 60; display: flex; gap: 10px; align-items: center;
+  background: #1f1c26; border: 2px solid var(--amarelo); border-radius: 999px; padding: 6px 8px 6px 14px; max-width: calc(100vw - 20px);
+  box-shadow: 0 6px 24px rgba(0,0,0,.45); font-size: 13px; }
+.tarefa #tarefaTexto { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.giro-tarefa { width: 14px; height: 14px; border: 2px solid var(--amarelo); border-right-color: transparent; border-radius: 50%; flex: none; animation: girar 0.9s linear infinite; }
+@keyframes girar { to { transform: rotate(360deg); } }
+.pagina .status.parou { background: var(--destaque); color: #fff; }
+.tarefa:not([hidden]) ~ .toast { bottom: 72px; }

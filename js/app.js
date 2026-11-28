@@ -47,6 +47,42 @@ function aviso(msg, tipo = "") {
   toastTimer = setTimeout(() => (t.hidden = true), tipo === "erro" ? 6000 : 3000);
 }
 
+// ---------- tarefas longas (traduzir/revisar em lote) ----------
+// Mantém a tela do celular acesa (se a tela apagar, o navegador pausa o site e a tradução para),
+// avisa antes de fechar a aba e mostra o andamento em qualquer tela, com botão para parar.
+let tarefaAtual = null;
+async function rodarTarefa(titulo, fn) {
+  if (tarefaAtual) { aviso(`Espere terminar: ${tarefaAtual.titulo}.`, "erro"); return null; }
+  const t = { titulo, parar: false };
+  tarefaAtual = t;
+  const caixa = $("#tarefa"), texto = $("#tarefaTexto"), btn = $("#tarefaParar");
+  t.mostrar = (msg) => { texto.textContent = `${titulo}: ${msg}`; };
+  t.mostrar("começando…");
+  btn.disabled = false; btn.textContent = "⏹ Parar";
+  btn.onclick = () => { t.parar = true; btn.disabled = true; btn.textContent = "Parando…"; t.mostrar("parando depois das páginas em andamento…"); };
+  caixa.hidden = false;
+  let trava = null;
+  const pegarTrava = async () => {
+    try { if ("wakeLock" in navigator && document.visibilityState === "visible" && !trava) { trava = await navigator.wakeLock.request("screen"); trava.addEventListener?.("release", () => (trava = null)); } } catch { trava = null; }
+  };
+  const aoVoltar = () => { if (document.visibilityState === "visible") pegarTrava(); };
+  const naoSair = (e) => { e.preventDefault(); e.returnValue = ""; return ""; };
+  document.addEventListener("visibilitychange", aoVoltar);
+  window.addEventListener("beforeunload", naoSair);
+  await pegarTrava();
+  try { return await fn(t); }
+  finally {
+    document.removeEventListener("visibilitychange", aoVoltar);
+    window.removeEventListener("beforeunload", naoSair);
+    try { await trava?.release(); } catch { /* já solta */ }
+    tarefaAtual = null;
+    caixa.hidden = true;
+  }
+}
+// Página que ficou "Traduzindo…" porque a tradução foi interrompida (tela apagou, aba fechou).
+const interrompida = (p) => p.status === "traduzindo" && Date.now() - Date.parse(p.updated_at || 0) > 8 * 60 * 1000;
+const rotuloStatus = (p) => (interrompida(p) ? "Interrompida" : STATUS[p.status] || p.status);
+
 function tela(...filhos) {
   app.replaceChildren(...filhos);
   window.scrollTo(0, 0);
@@ -220,6 +256,7 @@ function formObra(obra = null, aoSalvar) {
     fonte: seletorFonte(obra?.fonte || "", "Automática (por tipo de balão)"),
     placas: h("input", { type: "checkbox", checked: obra ? obra.traduzir_placas !== false : true }),
     sfx: h("input", { type: "checkbox", checked: obra ? obra.traduzir_sfx === true : false }),
+    glosAuto: h("input", { type: "checkbox", checked: obra ? obra.glossario_auto !== false : true }),
   };
   const btn = h("button", { class: "btn primario", type: "submit" }, obra ? "Salvar alterações" : "Criar obra");
   const form = h("form", {
@@ -232,7 +269,7 @@ function formObra(obra = null, aoSalvar) {
           titulo: f.titulo.value.trim(), tipo: f.tipo.value, idioma_origem: f.origem.value,
           idioma_destino: f.destino.value, descricao: f.descricao.value.trim() || null, glossario: f.glossario.value.trim() || null,
           fonte: f.fonte.valor() || null,
-          traduzir_placas: f.placas.checked, traduzir_sfx: f.sfx.checked,
+          traduzir_placas: f.placas.checked, traduzir_sfx: f.sfx.checked, glossario_auto: f.glosAuto.checked,
         };
         let salvo = obra
           ? checar(await sb.from("obras").update(dados).eq("id", obra.id).select().single())
@@ -265,6 +302,7 @@ function formObra(obra = null, aoSalvar) {
       h("label", { class: "check" }, f.placas, "Placas, telas e avisos — só os que importam para a história"),
       h("label", { class: "check" }, f.sfx, "Efeitos sonoros (BAM, ARGH…) — redesenha a arte embaixo, demora mais")),
     h("label", {}, "Glossário de nomes e termos", h("small", {}, "A IA vai usar sempre estes termos — deixa a tradução consistente."), f.glossario),
+    h("label", { class: "check" }, f.glosAuto, "Aprender nomes e termos sozinho (a IA vai completando o glossário a cada página)"),
     h("label", {}, "Fonte da tradução", h("small", {}, "As fontes ficam guardadas no site; outras podem vir do Google Fonts (ex.: Google: Roboto)."), f.fonte),
     h("label", {}, "Capa", f.capa),
     btn,
@@ -302,8 +340,34 @@ async function telaObras() {
 }
 
 async function apagarArquivos(paths) {
-  const lista = paths.filter(Boolean);
+  const lista = [...new Set(paths.filter(Boolean))];
   for (let i = 0; i < lista.length; i += 100) await sb.storage.from(BUCKET).remove(lista.slice(i, i + 100));
+}
+// Todos os arquivos de uma pasta do armazenamento (com subpastas). Devolve [{ path, tamanho }].
+async function listarPasta(prefixo) {
+  const saida = [];
+  const pastas = [prefixo.replace(/\/$/, "")];
+  while (pastas.length) {
+    const pasta = pastas.shift();
+    for (let offset = 0; ; offset += 1000) {
+      const { data, error } = await sb.storage.from(BUCKET).list(pasta, { limit: 1000, offset });
+      if (error) throw error;
+      for (const it of data || []) {
+        const path = `${pasta}/${it.name}`;
+        if (it.id == null && !it.metadata) pastas.push(path);
+        else saida.push({ path, tamanho: Number(it.metadata?.size) || 0, quando: Date.parse(it.updated_at || it.created_at || "") || 0 });
+      }
+      if (!data || data.length < 1000) break;
+    }
+  }
+  return saida;
+}
+// Apaga a pasta inteira (originais, traduzidas, remendos e versões antigas que ficaram para trás).
+async function apagarPasta(prefixo) {
+  const arquivos = await listarPasta(prefixo);
+  await apagarArquivos(arquivos.map((a) => a.path));
+  arquivos.forEach((a) => { cacheUrl.delete(a.path); cacheRemendo.delete(a.path); });
+  return arquivos.length;
 }
 
 async function telaObra(id, enviar = null) {
@@ -319,9 +383,8 @@ async function telaObra(id, enviar = null) {
     if (!confirm(`Apagar "${obra.titulo}" com todos os capítulos e imagens? Não dá para desfazer.${obra.bettermanga_serie ? "\n\nO que já foi enviado ao Better Mangá continua lá." : ""}`)) return;
     const fim = botaoCarregando(btnApagar, "Apagando…");
     try {
-      const pgs = checar(await sb.from("paginas").select("original_path, traduzida_path, capitulos!inner(obra_id)").eq("capitulos.obra_id", id));
-      await apagarArquivos([obra.capa_path, ...pgs.flatMap((p) => [p.original_path, p.traduzida_path])]);
       checar(await sb.from("obras").delete().eq("id", id));
+      await apagarPasta(`${usuario.id}/${id}`).catch(() => {});
       aviso("Obra apagada.");
       location.hash = "#/obras";
     } catch (e) { aviso(e.message, "erro"); fim(); }
@@ -452,9 +515,84 @@ function seletorModelo(atual) {
   return sel;
 }
 
+// Pede a tradução à IA. Página longa (webtoon) vai em trechos que se sobrepõem — inteira, a imagem seria
+// encolhida e as letras ficariam pequenas demais para a IA ler e posicionar direito.
+const PROPORCAO_LONGA = 2.3;
+async function traduzirComIA(pagina, obra, modelo, img, aoPasso) {
+  const W = img.naturalWidth, H = img.naturalHeight;
+  let r;
+  if (H / W <= PROPORCAO_LONGA) r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
+  else {
+    const alto = Math.round(W * 1.6), passo = Math.round(W * 1.2);
+    const trechos = [];
+    for (let y = 0; ; y += passo) {
+      const y0 = Math.max(0, Math.min(y, H - alto)), y1 = Math.min(H, y0 + alto);
+      trechos.push([y0, y1]);
+      if (y1 >= H || trechos.length >= 30) break;
+    }
+    const todos = [], termos = [];
+    let anterior = "", modeloUsado = modelo;
+    for (let k = 0; k < trechos.length; k++) {
+      const [y0, y1] = trechos[k];
+      aoPasso?.(`lendo trecho ${k + 1}/${trechos.length}`);
+      const c = document.createElement("canvas");
+      c.width = W; c.height = y1 - y0;
+      c.getContext("2d").drawImage(img, 0, y0, W, y1 - y0, 0, 0, W, y1 - y0);
+      const parte = await chamarIA("traduzir", {
+        pagina_id: pagina.id, modelo, imagem: c.toDataURL("image/jpeg", 0.92), parte: { i: k + 1, n: trechos.length }, contexto_extra: anterior.slice(-3000),
+      });
+      modeloUsado = parte.modelo || modeloUsado;
+      termos.push(...(parte.termos || []));
+      const hT = y1 - y0;
+      for (const b of parte.baloes || []) {
+        const conv = (yy, hh) => [((y0 + (yy / 100) * hT) / H) * 100, ((hh / 100) * hT / H) * 100];
+        const [y, h2] = conv(b.y, b.h), [ty, th] = conv(b.ty ?? b.y, b.th || b.h);
+        // distância do texto até as bordas cortadas do trecho (0 = encostado no corte)
+        const topo = k > 0 ? (b.ty ?? b.y) : 100, base = k < trechos.length - 1 ? 100 - ((b.ty ?? b.y) + (b.th || b.h)) : 100;
+        todos.push({ ...b, y, h: h2, ty, th, _margem: Math.min(topo, base) });
+      }
+      anterior += (parte.baloes || []).map((b) => `- ${b.original} => ${b.traducao}`).join("\n") + "\n";
+    }
+    // o mesmo texto lido em dois trechos: fica a leitura mais longe do corte
+    const sobrepoe = (a, b) => {
+      const ix = Math.max(0, Math.min(a.tx + a.tw, b.tx + b.tw) - Math.max(a.tx, b.tx));
+      const iy = Math.max(0, Math.min(a.ty + a.th, b.ty + b.th) - Math.max(a.ty, b.ty));
+      return (ix * iy) / Math.max(1e-6, Math.min(a.tw * a.th, b.tw * b.th));
+    };
+    const ficam = [];
+    for (const b of todos.sort((a, c) => c._margem - a._margem)) if (!ficam.some((f) => sobrepoe(f, b) > 0.35)) ficam.push(b);
+    ficam.sort((a, c) => a.ty - c.ty || a.tx - c.tx);
+    const baloes = ficam.map(({ _margem, ...b }) => b);
+    checar(await sb.from("paginas").update({ baloes, modelo: modeloUsado, status: "traduzida", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id));
+    r = { baloes, termos, modelo: modeloUsado };
+  }
+  await aprenderTermos(obra, r.termos).catch(() => {});
+  return r;
+}
+
+// Glossário automático: junta no glossário da obra os nomes/termos novos que a IA encontrou.
+async function aprenderTermos(obra, termos) {
+  if (!termos?.length || obra?.glossario_auto === false) return;
+  const atual = checar(await sb.from("obras").select("glossario").eq("id", obra.id).single()).glossario || "";
+  const linhas = atual.split("\n").map((l) => l.trim()).filter(Boolean);
+  const ja = new Set(linhas.map((l) => l.split("=")[0].trim().toLowerCase()));
+  const novos = [];
+  for (const t of termos) {
+    const k = t.original.trim().toLowerCase();
+    if (!k || ja.has(k)) continue;
+    ja.add(k); novos.push(`${t.original.trim()} = ${t.traducao.trim()}`);
+  }
+  if (!novos.length || linhas.length >= 400) return;
+  const glossario = [...linhas, ...novos].slice(0, 400).join("\n");
+  checar(await sb.from("obras").update({ glossario }).eq("id", obra.id));
+  obra.glossario = glossario;
+}
+
 async function traduzirESalvar(pagina, obra, modelo) {
-  const r = await chamarIA("traduzir", { pagina_id: pagina.id, modelo });
   const img = await carregarImagem(pagina.original_path);
+  let r;
+  try { r = await traduzirComIA(pagina, obra, modelo, img); }
+  catch (e) { URL.revokeObjectURL(img.src); throw e; }
   // ajusta as caixas às letras reais da imagem (a IA erra as posições)
   const baloes = refinarBaloes(img, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
   let falhas = [];
@@ -489,6 +627,7 @@ async function repintarArte(pagina, obra, modelo, baloes, img, { aoPasso, forcar
     try {
       const prep = prepararRepintura(img, b);
       const r = await chamar("repintar", { imagem: prep.imagem, mascara: prep.mascara, modelo, dica: b.original || "" });
+      if (!/^data:image\//.test(r.imagem || "")) throw new Error("a IA de imagem não devolveu imagem");
       const rem = await montarRemendo(img, prep, r.imagem);
       const path = `${usuario.id}/${obra.id}/${pagina.capitulo_id}/remendos/${pagina.id.slice(0, 8)}-${i}-${Date.now().toString(36)}.png`;
       checar(await sb.storage.from(BUCKET).upload(path, rem.blob, { upsert: true, contentType: "image/png" }));
@@ -508,14 +647,26 @@ async function repintarArte(pagina, obra, modelo, baloes, img, { aoPasso, forcar
   return falhas;
 }
 
+// Formato da imagem final: WebP (~40% menor que JPEG na mesma qualidade: carrega mais rápido no
+// Better Mangá e gasta menos do tráfego do plano grátis). JPEG se o navegador não gerar WebP.
+let formatoCache = null;
+function formatoSaida() {
+  if (formatoCache) return formatoCache;
+  let webp = false;
+  try { const c = document.createElement("canvas"); c.width = c.height = 2; webp = c.toDataURL("image/webp").startsWith("data:image/webp"); } catch { webp = false; }
+  formatoCache = webp ? { tipo: "image/webp", ext: "webp", qualidade: 0.9 } : { tipo: "image/jpeg", ext: "jpg", qualidade: 0.92 };
+  return formatoCache;
+}
+
 // Gera a imagem final, guarda no armazenamento e atualiza a página no banco.
 async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, revisao } = {}) {
   const img = imgPronta || await carregarImagem(pagina.original_path);
   const canvas = await renderizar(img, pagina.baloes || [], opcoesRender(obra, pagina.maiusculas));
   if (!imgPronta) URL.revokeObjectURL(img.src);
-  const blob = await canvasParaBlob(canvas);
-  const path = `${usuario.id}/${obra.id}/${pagina.capitulo_id}/traduzidas/${String(pagina.ordem).padStart(3, "0")}-${pagina.id.slice(0, 8)}-${Date.now().toString(36)}.jpg`;
-  checar(await sb.storage.from(BUCKET).upload(path, blob, { upsert: true, contentType: "image/jpeg" }));
+  const fmt = formatoSaida();
+  const blob = await canvasParaBlob(canvas, fmt.tipo, fmt.qualidade);
+  const path = `${usuario.id}/${obra.id}/${pagina.capitulo_id}/traduzidas/${String(pagina.ordem).padStart(3, "0")}-${pagina.id.slice(0, 8)}-${Date.now().toString(36)}.${fmt.ext}`;
+  checar(await sb.storage.from(BUCKET).upload(path, blob, { upsert: true, contentType: fmt.tipo }));
   const dados = { traduzida_path: path, status: status || "salva", baloes: pagina.baloes, updated_at: new Date().toISOString() };
   if (revisao !== undefined) dados.revisao = revisao;
   checar(await sb.from("paginas").update(dados).eq("id", pagina.id));
@@ -682,7 +833,7 @@ async function telaCapitulo(id) {
     h("a", { class: `pagina st-${p.status}`, href: `#/pagina/${p.id}`, title: p.erro || (p.revisao?.pendentes || []).map((x) => x.descricao).join("\n") },
       imgAssinada(p.traduzida_path || p.original_path),
       h("span", { class: "num" }, p.ordem),
-      h("span", { class: "status" }, STATUS[p.status] || p.status))));
+      h("span", { class: `status ${interrompida(p) ? "parou" : ""}` }, rotuloStatus(p)))));
   desenhar();
 
   const revisarDepois = h("input", { type: "checkbox" });
@@ -695,10 +846,15 @@ async function telaCapitulo(id) {
     const fila = paginas.filter((p) => refazer.checked || !PRONTAS.includes(p.status));
     if (!fila.length) return aviso("Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
     travar(true);
-    const r = await traduzirLote(fila, obra, modelo.value, (f, t, e) => { atualizarProgresso(f / t, `${f}/${t} páginas${e ? ` · ${e} com erro` : ""}`); recarregar(); }, { revisar: revisarDepois.checked, refazer: refazer.checked });
-    await recarregar();
+    const r = await rodarTarefa(`Cap. ${Number(cap.numero)}`, (tarefa) => traduzirLote(fila, obra, modelo.value, (f, t, e) => {
+      const msg = `${f}/${t} páginas${e ? ` · ${e} com erro` : ""}`;
+      atualizarProgresso(f / t, msg); tarefa.mostrar(`traduzindo ${msg}`); recarregar();
+    }, { revisar: revisarDepois.checked, refazer: refazer.checked, tarefa }));
+    if (document.body.contains(grade)) await recarregar();
     travar(false);
+    if (!r) return;
     if (r.parado) aviso(r.parado, "erro");
+    else if (r.parou) aviso(`Parado: ${r.feitas} página(s) feitas. Toque em “Traduzir tudo” para continuar de onde parou.`);
     else aviso(r.erros ? `Concluído com ${r.erros} erro(s). Abra as páginas marcadas para ver.` : "Capítulo traduzido e salvo!", r.erros ? "erro" : "");
   };
 
@@ -706,11 +862,15 @@ async function telaCapitulo(id) {
     const fila = paginas.filter((p) => PRONTAS.includes(p.status) || p.status === "traduzida");
     if (!fila.length) return aviso("Nenhuma página traduzida para revisar.");
     travar(true);
-    const r = await revisarLote(fila, obra, modelo.value, (f, t, e) => { atualizarProgresso(f / t, `Revisando ${f}/${t}${e ? ` · ${e} com erro` : ""}`); recarregar(); });
-    await recarregar();
+    const r = await rodarTarefa(`Revisão cap. ${Number(cap.numero)}`, (tarefa) => revisarLote(fila, obra, modelo.value, (f, t, e) => {
+      atualizarProgresso(f / t, `Revisando ${f}/${t}${e ? ` · ${e} com erro` : ""}`); recarregar();
+    }, { tarefa }));
+    if (document.body.contains(grade)) await recarregar();
     travar(false);
+    if (!r) return;
     const atencao = paginas.filter((p) => p.status === "atencao").length;
     if (r.parado) aviso(r.parado, "erro");
+    else if (r.parou) aviso(`Revisão parada: ${r.feitas} página(s) revisadas.`);
     else aviso(atencao ? `Revisão feita: ${atencao} página(s) precisam da sua olhada (marcadas com ⚠).` : "Revisão feita: tudo certo!", atencao ? "erro" : "");
   };
 
@@ -734,9 +894,12 @@ async function telaCapitulo(id) {
   const btnApagar = h("button", { class: "btn perigo" }, "Apagar capítulo");
   btnApagar.onclick = async () => {
     if (!confirm(`Apagar o capítulo ${Number(cap.numero)} e suas imagens?${cap.bettermanga_em ? "\n\nO que já foi enviado ao Better Mangá continua lá." : ""}`)) return;
-    await apagarArquivos(paginas.flatMap((p) => [p.original_path, p.traduzida_path]));
-    checar(await sb.from("capitulos").delete().eq("id", id));
-    location.hash = `#/obra/${obra.id}`;
+    const fim = botaoCarregando(btnApagar, "Apagando…");
+    try {
+      checar(await sb.from("capitulos").delete().eq("id", id));
+      await apagarPasta(`${usuario.id}/${obra.id}/${id}`).catch(() => {});
+      location.hash = `#/obra/${obra.id}`;
+    } catch (e) { aviso(e.message, "erro"); fim(); }
   };
 
   tela(
@@ -1107,8 +1270,8 @@ async function telaPagina(id) {
     if (baloes.length && !confirm("Substituir a tradução atual por uma nova?")) return;
     const fim = botaoCarregando(btnIA, "Traduzindo… (pode levar ~30 s)");
     try {
-      const r = await chamarIA("traduzir", { pagina_id: id, modelo: modelo.value });
-      baloes = refinarBaloes(imgOriginal, r.baloes || []);
+      const r = await traduzirComIA(pagina, obra, modelo.value, imgOriginal, (t) => (btnIA.textContent = `✨ ${t}…`));
+      baloes = refinarBaloes(imgOriginal, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
       pagina.status = "traduzida";
       marcar(); desenharCamada(); desenharLista(); await redesenhar();
       aviso(`${baloes.length} texto(s) traduzido(s) com ${r.modelo}. Confira e salve.`);
@@ -1224,11 +1387,11 @@ const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 const ERRO_FATAL = /OpenAI \(401\)|quota|billing|Conecte sua conta|limite de uso do seu plano|expirou/i;
 
 // Traduz e salva páginas (2 por vez). Para tudo se a conta/chave falhar ou o limite acabar.
-async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = false, refazer = false } = {}) {
+async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = false, refazer = false, tarefa = null } = {}) {
   const tarefas = [...paginas];
   let feitas = 0, erros = 0, parado = null;
   const trabalhador = async () => {
-    while (tarefas.length && !parado) {
+    while (tarefas.length && !parado && !tarefa?.parar) {
       const p = tarefas.shift();
       for (let tentativa = 0; tentativa < 3; tentativa++) {
         try {
@@ -1248,19 +1411,19 @@ async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = fals
     }
   };
   await Promise.all([trabalhador(), trabalhador()]);
-  return { feitas, erros, parado };
+  return { feitas, erros, parado, parou: !!tarefa?.parar };
 }
 
-async function revisarLote(paginas, obra, modelo, aoProgresso) {
+async function revisarLote(paginas, obra, modelo, aoProgresso, { tarefa = null } = {}) {
   const tarefas = [...paginas];
   let feitas = 0, erros = 0, parado = null;
   const trabalhador = async () => {
-    while (tarefas.length && !parado) {
+    while (tarefas.length && !parado && !tarefa?.parar) {
       const p = tarefas.shift();
       for (let tentativa = 0; tentativa < 3; tentativa++) {
         try {
           if (!p.baloes?.length) { p.status === "traduzida" || erros++; break; }
-          await revisarPagina(p, obra, modelo);
+          await revisarPagina(p, obra, modelo, (passo) => tarefa?.mostrar(`página ${p.ordem}: ${passo}…`));
           break;
         } catch (e) {
           const msg = e.message || "";
@@ -1274,7 +1437,7 @@ async function revisarLote(paginas, obra, modelo, aoProgresso) {
     }
   };
   await Promise.all([trabalhador(), trabalhador()]);
-  return { feitas, erros, parado };
+  return { feitas, erros, parado, parou: !!tarefa?.parar };
 }
 
 function barraProgresso() {
@@ -1290,7 +1453,8 @@ function painelTraduzirObra(obra, modo = "traduzir") {
   const btn = h("button", { class: "btn primario" }, "Começar");
   const prog = barraProgresso();
   prog.hidden = true;
-  btn.onclick = async () => {
+  btn.onclick = () => rodarTarefa(modo === "traduzir" ? `Obra ${obra.titulo}` : `Revisão de ${obra.titulo}`, (tarefa) => executar(tarefa));
+  const executar = async (tarefa) => {
     btn.disabled = true; prog.hidden = false;
     const caps = checar(await sb.from("capitulos").select("id, numero").eq("obra_id", obra.id).order("numero"));
     let total = 0, feitasTotal = 0, errosTotal = 0;
@@ -1303,21 +1467,27 @@ function painelTraduzirObra(obra, modo = "traduzir") {
       if (pgs.length) { porCap.push([c, pgs]); total += pgs.length; }
     }
     if (!total) { aviso(modo === "traduzir" ? "Nada pendente para traduzir." : "Nada para revisar."); btn.disabled = false; return; }
+    let parou = false;
     for (const [c, pgs] of porCap) {
-      const prog1 = (f, t, e) => prog.definir((feitasTotal + f) / total, `Cap. ${Number(c.numero)} — ${feitasTotal + f}/${total} páginas${errosTotal + e ? ` · ${errosTotal + e} erro(s)` : ""}`);
+      const prog1 = (f, t, e) => {
+        const msg = `Cap. ${Number(c.numero)} — ${feitasTotal + f}/${total} páginas${errosTotal + e ? ` · ${errosTotal + e} erro(s)` : ""}`;
+        prog.definir((feitasTotal + f) / total, msg); tarefa.mostrar(msg);
+      };
       const r = modo === "traduzir"
-        ? await traduzirLote(pgs, obra, modelo.value, prog1, { revisar: extra.checked })
-        : await revisarLote(pgs, obra, modelo.value, prog1);
+        ? await traduzirLote(pgs, obra, modelo.value, prog1, { revisar: extra.checked, tarefa })
+        : await revisarLote(pgs, obra, modelo.value, prog1, { tarefa });
       feitasTotal += r.feitas; errosTotal += r.erros;
       if (r.parado) { aviso(r.parado, "erro"); break; }
+      if (r.parou) { parou = true; break; }
     }
-    aviso(errosTotal ? `Terminou com ${errosTotal} erro(s).` : (modo === "traduzir" ? "Obra traduzida!" : "Revisão da obra concluída!"), errosTotal ? "erro" : "");
-    telaObra(obra.id);
+    if (parou) aviso(`Parado: ${feitasTotal} página(s) feitas. Pode continuar depois — só as que faltam são feitas.`);
+    else aviso(errosTotal ? `Terminou com ${errosTotal} erro(s).` : (modo === "traduzir" ? "Obra traduzida!" : "Revisão da obra concluída!"), errosTotal ? "erro" : "");
+    if (location.hash.startsWith(`#/obra/${obra.id}`)) telaObra(obra.id);
   };
   return h("section", { class: "cartao form" },
     h("h2", {}, modo === "traduzir" ? "Traduzir todos os capítulos" : "Revisar a obra inteira"),
     h("p", { class: "sub" }, modo === "traduzir"
-      ? "Traduz e salva todas as páginas ainda não salvas, capítulo por capítulo, em ordem. Deixe esta tela aberta até terminar."
+      ? "Traduz e salva todas as páginas ainda não salvas, capítulo por capítulo, em ordem. A tela do celular fica acesa enquanto isso; você pode navegar pelo site, mas não feche a aba."
       : "A IA compara cada página original com a traduzida, corrige o que achar (texto que sobrou, tradução ruim, texto faltando) e marca com ⚠ o que precisar da sua olhada."),
     h("label", {}, "Modelo", modelo),
     h("label", { class: "check" }, extra, modo === "traduzir" ? "revisar cada página depois de traduzir (mais lento, gasta o dobro)" : "revisar de novo as já revisadas"),
@@ -1708,7 +1878,57 @@ async function telaConexao(codigo) {
   tela(h("h1", {}, "Conexões"),
     h("div", { class: "grade-conexao" },
       h("div", { class: "coluna" }, cartaoGpt, cartaoChave, escolha),
-      h("div", { class: "coluna" }, cartaoBetterManga(codigoBM), formModelo)));
+      h("div", { class: "coluna" }, cartaoBetterManga(codigoBM), formModelo, cartaoArmazenamento())));
+}
+
+// ---------- armazenamento: mostra o espaço e apaga arquivos que nenhuma página usa mais ----------
+// Busca todas as linhas (o banco devolve no máximo 1000 por vez).
+async function todasLinhas(consulta) {
+  const tudo = [];
+  for (let de = 0; ; de += 1000) {
+    const parte = checar(await consulta().range(de, de + 999));
+    tudo.push(...parte);
+    if (parte.length < 1000) return tudo;
+  }
+}
+const mb = (n) => `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0)} MB`;
+function cartaoArmazenamento() {
+  const info = h("p", { class: "sub" }, "Imagens originais, traduzidas e partes redesenhadas da sua conta (o plano grátis tem 1 GB).");
+  const btnVer = h("button", { class: "btn" }, "📊 Ver espaço usado");
+  const btnLimpar = h("button", { class: "btn perigo", hidden: true }, "🧹 Apagar o que sobrou");
+  let sobras = [];
+  btnVer.onclick = async () => {
+    const fim = botaoCarregando(btnVer, "Contando…");
+    try {
+      const [arquivos, pgs, obras] = await Promise.all([
+        listarPasta(usuario.id),
+        todasLinhas(() => sb.from("paginas").select("id, original_path, traduzida_path, baloes").order("id")),
+        todasLinhas(() => sb.from("obras").select("id, capa_path").order("id")),
+      ]);
+      const usados = new Set([...obras.map((o) => o.capa_path),
+        ...pgs.flatMap((p) => [p.original_path, p.traduzida_path, ...(p.baloes || []).map((b) => b?.repintura?.path)])].filter(Boolean));
+      const umaHora = Date.now() - 3600_000; // nada recente: pode ser uma tradução em andamento
+      sobras = arquivos.filter((a) => !usados.has(a.path) && a.quando && a.quando < umaHora);
+      const total = arquivos.reduce((t, a) => t + a.tamanho, 0), lixo = sobras.reduce((t, a) => t + a.tamanho, 0);
+      info.replaceChildren(
+        h("b", {}, `${arquivos.length} arquivos · ${mb(total)}`), h("br"),
+        `Em uso: ${arquivos.length - sobras.length} (${mb(total - lixo)})`, h("br"),
+        sobras.length ? `Sobrando de capítulos apagados e versões antigas: ${sobras.length} (${mb(lixo)})` : "Nada sobrando. ✔");
+      btnLimpar.hidden = !sobras.length;
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
+  };
+  btnLimpar.onclick = async () => {
+    if (!confirm(`Apagar ${sobras.length} arquivo(s) que nenhuma página usa (${mb(sobras.reduce((t, a) => t + a.tamanho, 0))})? As páginas, traduções e o que está no Better Mangá não mudam.`)) return;
+    const fim = botaoCarregando(btnLimpar, "Apagando…");
+    try {
+      await apagarArquivos(sobras.map((a) => a.path));
+      aviso(`${sobras.length} arquivo(s) apagados.`);
+      btnLimpar.hidden = true; sobras = [];
+      fim(); btnVer.click();
+    } catch (e) { aviso(e.message, "erro"); fim(); }
+  };
+  return h("section", { class: "cartao form" }, h("h2", {}, "Armazenamento"), info, h("div", { class: "linha" }, btnVer, btnLimpar));
 }
 
 // ---------- links públicos (JSON im1, im2…) e Better Mangá ----------

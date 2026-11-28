@@ -207,7 +207,7 @@ function regrasEscopo(e: Escopo, destino: string) {
 - NUNCA: marca d'água, créditos da scan, nome/logo de site, número de página, assinatura do autor, texto ilegível ou cortado na borda, letras soltas sem sentido, texto que já está em ${destino}, texto que ficaria igual traduzido (só um nome, só "...", "?!", só números).`;
 }
 
-function promptSistema(o: { tipo: string; origem: string; destino: string; titulo: string; glossario?: string; contexto?: string; escopo: Escopo }) {
+function promptSistema(o: { tipo: string; origem: string; destino: string; titulo: string; glossario?: string; contexto?: string; escopo: Escopo; parte?: { i: number; n: number } }) {
   const ordem = o.tipo === "manga"
     ? "Mangá japonês: a ordem de leitura é da direita para a esquerda, de cima para baixo."
     : "A ordem de leitura é de cima para baixo e da esquerda para a direita.";
@@ -217,7 +217,7 @@ ${ordem}
 
 Tarefa: leia a página inteira, entenda a cena e traduza os textos que o leitor PRECISA ler — não tudo o que tem letra.
 ${regrasEscopo(o.escopo, o.destino)}
-
+${o.parte ? `\nATENÇÃO: esta imagem é o TRECHO ${o.parte.i} de ${o.parte.n} de uma página longa (webtoon). As posições são em porcentagem DESTE trecho.${o.parte.i > 1 ? " Ignore texto cortado pela borda de CIMA (ele aparece inteiro no trecho anterior)." : ""}${o.parte.i < o.parte.n ? " Ignore texto cortado pela borda de BAIXO (ele aparece inteiro no próximo trecho)." : ""}\n` : ""}
 Regras de tradução:
 - Tradução natural e fluida, como uma scan de qualidade; mantenha o tom, a personalidade e as gírias de cada personagem.
 - Não traduza literalmente; adapte expressões e piadas. Mantenha nomes próprios como estão (ou como no glossário).
@@ -230,9 +230,11 @@ Posições (MUITO IMPORTANTE, em PORCENTAGEM da largura e da altura da imagem, d
 - "area": o espaço livre DENTRO do balão/caixa onde a tradução pode ser escrita (o interior branco do balão ou da caixa de narração, sem a borda). Para onomatopeias e texto solto sobre o desenho, use a mesma caixa do texto.
 - "rotacao": se o texto original estiver INCLINADO (efeito sonoro em diagonal, placa torta, texto acompanhando um objeto), o ângulo em graus, de -90 a 90, positivo = sentido horário (a linha desce para a direita). Texto reto = 0. As caixas continuam retas (sem girar) em volta do texto.
 
+Glossário automático: em "termos", liste os NOMES PRÓPRIOS (personagens, lugares, grupos, técnicas, títulos) e termos especiais desta página que NÃO estão no glossário, com a forma que você usou na tradução — para manter igual nos próximos capítulos. Nada de palavras comuns. Se não houver, "termos": [].
+
 Responda APENAS com JSON neste formato, sem nenhum texto antes ou depois:
-{"baloes":[{"texto":[30.5,12.2,22,6],"area":[27,10,29,11],"rotacao":0,"tipo":"fala","original":"texto original","traducao":"texto traduzido"}]}
-tipo pode ser: fala, grito, pensamento, narracao, placa, sfx. Ordene na ordem de leitura. Se não houver texto, responda {"baloes":[]}.`;
+{"baloes":[{"texto":[30.5,12.2,22,6],"area":[27,10,29,11],"rotacao":0,"tipo":"fala","original":"texto original","traducao":"texto traduzido"}],"termos":[{"original":"성진우","traducao":"Sung Jinwoo"}]}
+tipo pode ser: fala, grito, pensamento, narracao, placa, sfx. Ordene na ordem de leitura. Se não houver texto, responda {"baloes":[],"termos":[]}.`;
 }
 
 function promptRevisao(o: { destino: string; glossario?: string; baloes: any[]; escopo: Escopo }) {
@@ -304,7 +306,12 @@ function precisaTraduzir(b: any, e: Escopo) {
 }
 function lerBaloes(conteudo: string, e: Escopo) {
   const parsed = lerJson(conteudo);
-  return (Array.isArray(parsed.baloes) ? parsed.baloes : []).map(normalizarBalao).filter((b: any) => precisaTraduzir(b, e));
+  const baloes = (Array.isArray(parsed.baloes) ? parsed.baloes : []).map(normalizarBalao).filter((b: any) => precisaTraduzir(b, e));
+  const termos = (Array.isArray(parsed.termos) ? parsed.termos : [])
+    .map((t: any) => ({ original: String(t?.original || "").trim().slice(0, 60), traducao: String(t?.traducao || "").trim().slice(0, 60) }))
+    .filter((t: any) => t.original && t.traducao && !/[=\n]/.test(t.original + t.traducao))
+    .slice(0, 12);
+  return { baloes, termos };
 }
 
 async function provedorDo(userId: string) {
@@ -567,7 +574,10 @@ async function publicarCapitulo(userId: string, capId: string, usarOriginal = fa
   if (faltando.length && !usarOriginal) return { cap, faltando, paginas: null as string[] | null };
   const paginas = await emParalelo(pgs.map((p) => async () => {
     const origem = daConta(p.traduzida_path || p.original_path, userId);
-    const destino = `${userId}/${cap.obra_id}/${cap.id}/${p.id}.${extDe(origem)}`;
+    // o link público nunca muda depois de criado (mesmo se a imagem trocar de JPEG para WebP):
+    // o Better Mangá continua apontando para ele; o tipo certo vai no arquivo
+    const fixo = typeof p.publica_path === "string" && p.publica_path.startsWith(`${userId}/${cap.obra_id}/${cap.id}/${p.id}.`) ? p.publica_path : null;
+    const destino = fixo || `${userId}/${cap.obra_id}/${cap.id}/${p.id}.${extDe(origem)}`;
     if (p.publica_origem !== origem || p.publica_path !== destino) {
       await copiarParaPublico(origem, destino);
       if (p.publica_path && p.publica_path !== destino) await admin.storage.from(PUBLICAS).remove([p.publica_path]);
@@ -890,22 +900,35 @@ Deno.serve(async (req) => {
         .map((p: any) => (p.baloes || []).map((b: any) => `- ${b.original} => ${b.traducao}`).join("\n"))
         .filter(Boolean).join("\n");
 
-      await admin.from("paginas").update({ status: "traduzindo", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id);
+      // página longa (webtoon): o site manda um trecho por vez; o resultado só é gravado pelo site no fim
+      const recorte = corpo.imagem ? String(corpo.imagem) : null;
+      const parte = corpo.parte && Number.isInteger(Number(corpo.parte.i)) && Number.isInteger(Number(corpo.parte.n))
+        ? { i: Math.max(1, Number(corpo.parte.i)), n: Math.max(1, Math.min(30, Number(corpo.parte.n))) } : undefined;
+      if (recorte && (!/^data:image\/(jpeg|png|webp);base64,/.test(recorte) || recorte.length > 12_000_000)) return json({ erro: "Trecho de imagem inválido." }, 400);
+      const extra = corpo.contexto_extra ? String(corpo.contexto_extra).slice(0, 4000) : "";
+      if (!recorte || parte?.i === 1) await admin.from("paginas").update({ status: "traduzindo", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id);
 
       try {
-        const { data: url, error: e2 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.original_path, user.id), 900);
-        if (e2 || !url) throw new Error("Não consegui abrir a imagem original.");
+        let imagem = recorte;
+        if (!imagem) {
+          const { data: url, error: e2 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.original_path, user.id), 900);
+          if (e2 || !url) throw new Error("Não consegui abrir a imagem original.");
+          imagem = url.signedUrl;
+        }
         const sistema = promptSistema({
           tipo: obra?.tipo || "manhwa", origem: obra?.idioma_origem || "auto", destino,
-          titulo: obra?.titulo || "", glossario: obra?.glossario || "", contexto, escopo: escopoDa(obra),
+          titulo: obra?.titulo || "", glossario: obra?.glossario || "", escopo: escopoDa(obra), parte: recorte ? parte : undefined,
+          contexto: [contexto, extra && `(trechos anteriores desta mesma página)\n${extra}`].filter(Boolean).join("\n"),
         });
 
-        const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [url.signedUrl], corpo.esforco);
-        const baloes = lerBaloes(conteudo, escopoDa(obra));
-        await admin.from("paginas").update({
-          baloes, modelo, status: "traduzida", erro: null, updated_at: new Date().toISOString(),
-        }).eq("id", pagina.id);
-        return json({ baloes, modelo, provedor });
+        const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [imagem], corpo.esforco);
+        const { baloes, termos } = lerBaloes(conteudo, escopoDa(obra));
+        if (!recorte) {
+          await admin.from("paginas").update({
+            baloes, modelo, status: "traduzida", erro: null, updated_at: new Date().toISOString(),
+          }).eq("id", pagina.id);
+        }
+        return json({ baloes, termos, modelo, provedor });
       } catch (err) {
         const msg = (err as Error).message || String(err);
         await admin.from("paginas").update({ status: "erro", erro: msg, updated_at: new Date().toISOString() }).eq("id", pagina.id);
