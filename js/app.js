@@ -232,7 +232,7 @@ async function telaObras() {
         h("p", {}, "Primeiro crie a obra; depois adicione capítulos com as páginas para traduzir."));
 
   tela(
-    h("div", { class: "cabecalho" }, h("h1", {}, "Minhas obras"), h("div", { class: "linha" }, h("a", { class: "btn", href: "#/importar" }, "⬇ Importar do comix.to"), btnNova)),
+    h("div", { class: "cabecalho" }, h("h1", {}, "Minhas obras"), h("div", { class: "linha" }, h("a", { class: "btn", href: "#/importar" }, "⬇ Puxar do comix.to"), btnNova)),
     grade,
     area,
   );
@@ -825,7 +825,6 @@ function importadorCapitulos(obra, capsExistentes) {
 // ---------- importar obra do comix.to ----------
 async function telaImportar(payload) {
   const site = location.origin + location.pathname;
-  const codigo = bookmarklet(site);
   const area = h("div", {});
 
   async function mostrar(dados) {
@@ -874,32 +873,52 @@ async function telaImportar(payload) {
   btnColar.onclick = () => {
     try { mostrar(obraDoHtml(html.value)); } catch (e) { aviso("Não consegui ler: " + e.message, "erro"); }
   };
-  const btnCopiar = h("button", { class: "btn primario", type: "button" }, "📋 Copiar código do botão");
-  btnCopiar.onclick = async () => {
-    try { await navigator.clipboard.writeText(codigo); }
-    catch { const t = h("textarea", {}, codigo); document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
-    aviso("Código copiado!");
+
+  const btnGerar = h("button", { class: "btn primario", type: "button" }, "🔑 Gerar meu botão");
+  const caixaBotao = h("div", { class: "form", hidden: true });
+  btnGerar.onclick = async () => {
+    if (caixaBotao.dataset.ok && !confirm("Gerar um botão novo? O botão antigo para de funcionar.")) return;
+    const fim = botaoCarregando(btnGerar, "Gerando…");
+    try {
+      const { token } = await chamar("gerar_token_importacao");
+      const loader = `javascript:(()=>{window.__TDO_TOKEN='${token}';var s=document.createElement('script');s.type='module';s.src='${site}js/puxar.js?v='+Date.now();document.head.appendChild(s)})()`;
+      const btnCop = h("button", { class: "btn sucesso", type: "button" }, "📋 Copiar código do botão");
+      btnCop.onclick = async () => {
+        try { await navigator.clipboard.writeText(loader); }
+        catch { const t = h("textarea", {}, loader); document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
+        aviso("Código copiado! Agora crie o favorito.");
+      };
+      caixaBotao.replaceChildren(
+        h("p", { class: "estado ok" }, "● Botão pronto (é só seu — não compartilhe)"),
+        btnCop,
+        h("details", {}, h("summary", {}, "Ver o código"), h("pre", { class: "codigo" }, loader)));
+      caixaBotao.hidden = false;
+      caixaBotao.dataset.ok = "1";
+      btnGerar.textContent = "Gerar outro botão";
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
   };
 
   tela(
     h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › Importar"),
-    h("h1", {}, "Importar do comix.to"),
+    h("h1", {}, "Puxar obras do comix.to"),
     area,
     h("section", { class: "cartao form" },
-      h("h2", {}, "1. Criar a obra com um toque"),
+      h("h2", {}, "Botão “Puxar para o Tradutor”"),
+      h("p", { class: "sub" }, "Funciona dentro do comix.to, no seu navegador: lê a obra e as páginas dos capítulos que o site mostra para você e manda direto para cá — sem baixar arquivo nenhum."),
       h("ol", { class: "passos" },
-        h("li", {}, "Toque em ", h("b", {}, "Copiar código do botão"), "."),
-        h("li", {}, "No Chrome do celular, adicione qualquer página aos favoritos (☆). Depois edite esse favorito: nome ", h("b", {}, "Tradutor"), " e, no endereço, apague tudo e cole o código."),
-        h("li", {}, "Abra a página da obra no comix.to (ex.: comix.to/title/…), toque na barra de endereço, digite ", h("b", {}, "Tradutor"), " e toque no favorito com a estrela."),
-        h("li", {}, "Você volta para cá com título, capa, sinopse, tipo e idioma prontos. É só tocar em ", h("b", {}, "Criar obra"), ".")),
-      btnCopiar,
-      h("details", {}, h("summary", {}, "Ver o código"), h("pre", { class: "codigo" }, codigo)),
-      h("details", {}, h("summary", {}, "Sem favorito: colar o HTML da página"), html, btnColar)),
+        h("li", {}, "Toque em ", h("b", {}, "Gerar meu botão"), " e depois em ", h("b", {}, "Copiar código do botão"), "."),
+        h("li", {}, "No Chrome do celular, salve qualquer página nos favoritos (☆). Edite esse favorito: nome ", h("b", {}, "Tradutor"), "; no endereço, apague tudo e cole o código."),
+        h("li", {}, "No comix.to, abra a ", h("b", {}, "obra"), " ou um ", h("b", {}, "capítulo"), ". Toque na barra de endereço, digite ", h("b", {}, "Tradutor"), " e toque no favorito com a estrela."),
+        h("li", {}, "Aparece um painel embaixo: na página da obra, marque os capítulos e toque em ", h("b", {}, "Importar marcados"), ". Num capítulo, use ", h("b", {}, "Este + próximos"), " para puxar vários seguidos (ex.: abra o capítulo 1 e peça 50)."),
+        h("li", {}, "Deixe a aba aberta até terminar. Depois, aqui na obra, toque em ", h("b", {}, "✨ Traduzir pendentes"), ".")),
+      btnGerar, caixaBotao),
     h("section", { class: "cartao form" },
-      h("h2", {}, "2. Trazer os capítulos"),
-      h("p", {}, "O comix.to bloqueia downloads feitos por servidores, então as páginas precisam vir do seu celular: use a extensão ",
+      h("h2", {}, "Outras formas"),
+      h("details", {}, h("summary", {}, "Colar o HTML da página da obra"), html, btnColar),
+      h("p", { class: "sub" }, "Ou baixe os capítulos em CBZ (extensão ",
         h("a", { href: "https://addons.mozilla.org/addon/comix-chapter-downloader/", target: "_blank", rel: "noopener" }, "Comix Downloader"),
-        " no Firefox para Android, baixe os capítulos em CBZ e, na obra, toque em ", h("b", {}, "📦 Importar CBZ/ZIP"), ".")),
+        " no Firefox) e use ", h("b", {}, "📦 Importar CBZ/ZIP"), " na obra.")),
   );
 
   if (payload) {

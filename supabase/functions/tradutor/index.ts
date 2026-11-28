@@ -14,7 +14,7 @@ import { createRemoteJWKSet, jwtVerify } from "npm:jose@5";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-token, x-capitulo, x-ordem",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 const json = (data: unknown, status = 200) =>
@@ -241,12 +241,103 @@ async function provedorDo(userId: string) {
   return temChatgpt ? "chatgpt" : temChave ? "api" : null;
 }
 
+// ---------- importação direta (botão no comix.to) ----------
+async function sha256(txt: string) {
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(txt));
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function usuarioDoToken(tk: string | null) {
+  if (!tk || tk.length < 20) return null;
+  const { data } = await admin.from("tokens_importacao").select("user_id").eq("token_hash", await sha256(tk)).maybeSingle();
+  return data?.user_id as string | null;
+}
+const TIPOS_OK = new Set(["manga", "manhwa", "manhua", "comic", "outro"]);
+function limparObra(o: any) {
+  const d: Record<string, unknown> = {
+    titulo: String(o?.titulo || "").slice(0, 300),
+    titulo_alternativo: o?.titulo_alternativo ? String(o.titulo_alternativo).slice(0, 500) : null,
+    tipo: TIPOS_OK.has(o?.tipo) ? o.tipo : "manhwa",
+    idioma_origem: String(o?.idioma_origem || "auto").slice(0, 40),
+    descricao: o?.descricao ? String(o.descricao).slice(0, 4000) : null,
+    capa_url: o?.capa_url ? String(o.capa_url).slice(0, 1000) : null,
+    fonte_url: String(o?.fonte_url || "").slice(0, 1000),
+    generos: Array.isArray(o?.generos) ? o.generos.slice(0, 20).map((g: unknown) => String(g).slice(0, 60)) : null,
+  };
+  for (const k of Object.keys(d)) if (d[k] === null || d[k] === "") delete d[k];
+  return d;
+}
+async function obraDaFonte(userId: string, o: any, atualizar: boolean) {
+  const d = limparObra(o);
+  if (!d.fonte_url || !d.titulo) throw new Error("Dados da obra incompletos.");
+  const { data: existe } = await admin.from("obras").select("id, titulo").eq("user_id", userId).eq("fonte_url", d.fonte_url).maybeSingle();
+  if (existe) {
+    if (atualizar) await admin.from("obras").update(d).eq("id", existe.id);
+    return { obra_id: existe.id, criada: false };
+  }
+  const { data: cfg } = await admin.from("configuracoes").select("idioma_destino").eq("user_id", userId).maybeSingle();
+  const { data: nova, error } = await admin.from("obras")
+    .insert({ ...d, user_id: userId, idioma_destino: cfg?.idioma_destino || "Português (Brasil)" }).select("id").single();
+  if (error) throw error;
+  return { obra_id: nova.id, criada: true };
+}
+const EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" };
+
+async function receberPagina(req: Request) {
+  const userId = await usuarioDoToken(req.headers.get("x-token"));
+  if (!userId) return json({ erro: "Botão de importação inválido. Gere um novo no site." }, 401);
+  const tipo = (req.headers.get("content-type") || "").split(";")[0].trim();
+  if (!EXT[tipo]) return json({ erro: `Formato de imagem não aceito: ${tipo}` }, 400);
+  const capId = req.headers.get("x-capitulo") || "";
+  const ordem = Number(req.headers.get("x-ordem"));
+  if (!Number.isInteger(ordem) || ordem < 1) return json({ erro: "Ordem inválida." }, 400);
+  const { data: cap } = await admin.from("capitulos").select("id, obra_id, user_id").eq("id", capId).maybeSingle();
+  if (!cap || cap.user_id !== userId) return json({ erro: "Capítulo não encontrado." }, 404);
+  const bytes = new Uint8Array(await req.arrayBuffer());
+  if (bytes.length < 100 || bytes.length > 20 * 1024 * 1024) return json({ erro: "Imagem vazia ou grande demais." }, 400);
+  const path = `${userId}/${cap.obra_id}/${cap.id}/${String(ordem).padStart(3, "0")}-${crypto.randomUUID().slice(0, 8)}.${EXT[tipo]}`;
+  const { error: e1 } = await admin.storage.from("obras").upload(path, bytes, { contentType: tipo, upsert: true });
+  if (e1) throw e1;
+  const { data: antiga } = await admin.from("paginas").select("original_path, traduzida_path").eq("capitulo_id", cap.id).eq("ordem", ordem).maybeSingle();
+  const { error: e2 } = await admin.from("paginas").upsert({
+    capitulo_id: cap.id, user_id: userId, ordem, original_path: path, traduzida_path: null,
+    status: "pendente", baloes: [], erro: null, updated_at: new Date().toISOString(),
+  }, { onConflict: "capitulo_id,ordem" });
+  if (e2) throw e2;
+  const velhos = [antiga?.original_path, antiga?.traduzida_path].filter(Boolean) as string[];
+  if (velhos.length) await admin.storage.from("obras").remove(velhos);
+  return json({ ok: true });
+}
+
 // ---------- servidor ----------
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   try {
+    if (req.headers.get("x-token") && (req.headers.get("content-type") || "").startsWith("image/")) return await receberPagina(req);
     const corpo = await req.json().catch(() => ({}));
     const acao = corpo.acao as string;
+
+    // ações do botão de importação (autenticadas pelo token do botão)
+    if (acao === "importar_obra" || acao === "importar_capitulo" || acao === "importar_verificar") {
+      const userId = await usuarioDoToken(corpo.token);
+      if (!userId) return json({ erro: "Botão de importação inválido. Gere um novo no site (Obras → Importar do comix.to)." }, 401);
+      if (acao === "importar_verificar") return json({ ok: true });
+      if (acao === "importar_obra") return json(await obraDaFonte(userId, corpo.obra, true));
+      // importar_capitulo: cria (ou reaproveita) o capítulo e diz quais páginas já existem
+      const { obra_id } = await obraDaFonte(userId, corpo.obra, false);
+      const numero = Number(corpo.numero);
+      if (!Number.isFinite(numero)) return json({ erro: "Número do capítulo inválido." }, 400);
+      const { data: existe } = await admin.from("capitulos").select("id, paginas(ordem)").eq("obra_id", obra_id).eq("numero", numero).maybeSingle();
+      if (existe) {
+        const ja = (existe as any).paginas.map((p: any) => p.ordem);
+        if (ja.length >= Number(corpo.total || 0) && !corpo.substituir) return json({ obra_id, capitulo_id: existe.id, pular: true, existentes: ja });
+        return json({ obra_id, capitulo_id: existe.id, existentes: corpo.substituir ? [] : ja });
+      }
+      const { data: cap, error } = await admin.from("capitulos")
+        .insert({ obra_id, user_id: userId, numero, titulo: corpo.titulo ? String(corpo.titulo).slice(0, 200) : null, fonte_url: corpo.fonte_url ? String(corpo.fonte_url).slice(0, 1000) : null })
+        .select("id").single();
+      if (error) throw error;
+      return json({ obra_id, capitulo_id: cap.id, existentes: [] });
+    }
 
     if (acao === "cadastrar") {
       const email = String(corpo.email || "").trim();
@@ -287,6 +378,13 @@ Deno.serve(async (req) => {
     if (acao === "remover_chave") {
       await admin.from("chaves_api").delete().eq("user_id", user.id);
       return json({ ok: true });
+    }
+
+    if (acao === "gerar_token_importacao") {
+      const tk = "tdo_" + aleatorio(32);
+      await admin.from("tokens_importacao").delete().eq("user_id", user.id);
+      await admin.from("tokens_importacao").insert({ token_hash: await sha256(tk), user_id: user.id });
+      return json({ token: tk });
     }
 
     if (acao === "usar_provedor") {
