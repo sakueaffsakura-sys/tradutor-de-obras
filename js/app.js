@@ -3,6 +3,7 @@ import { SUPABASE_URL, SUPABASE_KEY, BUCKET } from "./config.js";
 import { renderizar, canvasParaBlob, refinarBaloes, modoLimpeza, TIPOS_BALAO, MODOS_LIMPEZA } from "./render.js";
 import { opcoesFontes, fonteDoBalao, carregarFonte } from "./fontes.js";
 import { analisarArquivos, prepararImagem, obraDoHtml, normalizarObraComix, decodificar, bookmarklet } from "./importar.js";
+import "./comix-core.js"; // Zip e salvarArquivo (globalThis.TDOCore)
 
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const app = document.getElementById("app");
@@ -265,7 +266,7 @@ async function apagarArquivos(paths) {
   for (let i = 0; i < lista.length; i += 100) await sb.storage.from(BUCKET).remove(lista.slice(i, i + 100));
 }
 
-async function telaObra(id) {
+async function telaObra(id, enviar = null) {
   tela(h("div", { class: "carregando" }, "Carregando…"));
   const obra = checar(await sb.from("obras").select("*").eq("id", id).single());
   const caps = checar(await sb.from("capitulos").select("*, paginas(status)").eq("obra_id", id).order("numero", { ascending: false }));
@@ -275,7 +276,7 @@ async function telaObra(id) {
   btnEditar.onclick = () => area.replaceChildren(formObra(obra, () => telaObra(id)));
   const btnApagar = h("button", { class: "btn perigo" }, "Apagar obra");
   btnApagar.onclick = async () => {
-    if (!confirm(`Apagar "${obra.titulo}" com todos os capítulos e imagens? Não dá para desfazer.`)) return;
+    if (!confirm(`Apagar "${obra.titulo}" com todos os capítulos e imagens? Não dá para desfazer.${obra.bettermanga_serie ? "\n\nO que já foi enviado ao Better Mangá continua lá." : ""}`)) return;
     const fim = botaoCarregando(btnApagar, "Apagando…");
     try {
       const pgs = checar(await sb.from("paginas").select("original_path, traduzida_path, capitulos!inner(obra_id)").eq("capitulos.obra_id", id));
@@ -299,6 +300,25 @@ async function telaObra(id) {
   const comAtencao = caps.reduce((n, c) => n + c.paginas.filter((p) => p.status === "atencao").length, 0);
   const btnRevisarObra = h("button", { class: "btn" }, `🔍 Revisar obra${paraRevisar ? ` (${paraRevisar} pág.)` : ""}`);
   btnRevisarObra.onclick = () => { area.replaceChildren(painelTraduzirObra(obra, "revisar")); area.scrollIntoView({ behavior: "smooth" }); };
+  const abrirEnvio = (capInicial = null) => { area.replaceChildren(painelBetterManga(obra, caps, capInicial)); area.scrollIntoView({ behavior: "smooth" }); };
+  const btnBM = h("button", { class: "btn primario" }, "🚀 Enviar ao Better Mangá");
+  btnBM.disabled = !caps.length;
+  btnBM.onclick = () => abrirEnvio();
+  const btnJson = h("button", { class: "btn" }, "{ } JSON dos links");
+  btnJson.disabled = !caps.length;
+  btnJson.onclick = () => { area.replaceChildren(painelJsonObra(obra, caps)); area.scrollIntoView({ behavior: "smooth" }); };
+
+  // situação no Better Mangá (só se a obra já foi enviada)
+  const linhaBM = h("p", { class: "linha-bm", hidden: !obra.bettermanga_slug });
+  if (obra.bettermanga_slug) {
+    const link = (texto) => h("a", { href: linkObraBM(obra.bettermanga_slug), target: "_blank", rel: "noopener" }, texto);
+    linhaBM.append("Better Mangá: ", link("ver obra ↗"));
+    chamar("bettermanga_obra", { obra_id: obra.id }).then((r) => {
+      if (!r.serie) { linhaBM.hidden = true; return; }
+      linhaBM.replaceChildren("Better Mangá: ", h("a", { href: linkObraBM(r.serie.slug), target: "_blank", rel: "noopener" }, `${r.serie.titulo} ↗`),
+        ` · ${r.serie.publicada ? "publicada" : "rascunho"} · ${r.numeros.length} cap. no site`);
+    }).catch(() => {});
+  }
 
   tela(
     h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › ", obra.titulo),
@@ -311,7 +331,9 @@ async function telaObra(id) {
         obra.glossario && h("details", {}, h("summary", {}, "Glossário"), h("pre", {}, obra.glossario)),
         obra.fonte_url && h("p", {}, h("a", { href: obra.fonte_url, target: "_blank", rel: "noopener" }, "Página original ↗")),
         comAtencao ? h("p", { class: "alerta" }, `⚠ ${comAtencao} página(s) marcadas para você conferir.`) : null,
+        linhaBM,
         h("div", { class: "linha" }, btnImportar, btnCap, btnTraduzirTudo, btnRevisarObra, btnEditar, btnApagar),
+        h("div", { class: "linha" }, btnBM, btnJson),
       ),
     ),
     h("h2", {}, "Capítulos"),
@@ -323,11 +345,16 @@ async function telaObra(id) {
           return h("a", { class: "cap cartao", href: `#/capitulo/${c.id}` },
             h("strong", {}, `Capítulo ${Number(c.numero)}`, c.titulo ? ` — ${c.titulo}` : ""),
             h("span", { class: "barra" }, h("i", { style: `width:${total ? (prontas / total) * 100 : 0}%` })),
-            h("small", {}, `${prontas}/${total} páginas traduzidas${atencao ? ` · ⚠ ${atencao} para conferir` : ""}`));
+            h("small", {}, `${prontas}/${total} páginas traduzidas${atencao ? ` · ⚠ ${atencao} para conferir` : ""}`),
+            c.bettermanga_em ? h("span", { class: "selo-site" }, "no Better Mangá") : null);
         }))
       : h("p", { class: "vazio" }, "Nenhum capítulo. Use “📦 Importar CBZ/ZIP” ou “+ Novo capítulo”."),
     area,
   );
+  if (enviar) {
+    history.replaceState(null, "", `#/obra/${id}`);
+    abrirEnvio(typeof enviar === "string" ? enviar : null);
+  }
 }
 
 async function enviarPaginas(obra, capId, arquivos, ordemInicial, progresso) {
@@ -544,9 +571,14 @@ async function telaCapitulo(id) {
     } catch (e) { aviso(e.message, "erro"); fim(); }
   };
 
+  const areaExtra = h("div", {});
+  const btnJson = h("button", { class: "btn" }, "{ } JSON dos links");
+  btnJson.onclick = () => { areaExtra.replaceChildren(painelJsonCapitulo(cap, obra)); areaExtra.scrollIntoView({ behavior: "smooth" }); };
+  const btnBM = h("a", { class: "btn", href: `#/obra/${obra.id}/enviar/${cap.id}` }, "🚀 Enviar ao Better Mangá");
+
   const btnApagar = h("button", { class: "btn perigo" }, "Apagar capítulo");
   btnApagar.onclick = async () => {
-    if (!confirm(`Apagar o capítulo ${Number(cap.numero)} e suas imagens?`)) return;
+    if (!confirm(`Apagar o capítulo ${Number(cap.numero)} e suas imagens?${cap.bettermanga_em ? "\n\nO que já foi enviado ao Better Mangá continua lá." : ""}`)) return;
     await apagarArquivos(paginas.flatMap((p) => [p.original_path, p.traduzida_path]));
     checar(await sb.from("capitulos").delete().eq("id", id));
     location.hash = `#/obra/${obra.id}`;
@@ -556,7 +588,7 @@ async function telaCapitulo(id) {
     h("p", { class: "trilha" }, h("a", { href: "#/obras" }, "Obras"), " › ", h("a", { href: `#/obra/${obra.id}` }, obra.titulo), " › ", `Cap. ${Number(cap.numero)}`),
     h("div", { class: "cabecalho" },
       h("h1", {}, `Capítulo ${Number(cap.numero)}`, cap.titulo ? h("small", {}, " " + cap.titulo) : ""),
-      h("a", { class: "btn", href: `#/ler/${id}` }, "📖 Ler")),
+      h("div", { class: "linha" }, btnJson, btnBM, h("a", { class: "btn", href: `#/ler/${id}` }, "📖 Ler"))),
     h("section", { class: "cartao barra-acoes" },
       h("label", { class: "inline" }, "Modelo", modelo),
       h("label", { class: "inline check" }, refazer, "refazer as já traduzidas"),
@@ -565,6 +597,7 @@ async function telaCapitulo(id) {
       btnRevisar,
       progresso,
     ),
+    areaExtra,
     grade,
     h("div", { class: "linha fim" }, btnMais, maisPaginas, btnApagar),
   );
@@ -1153,7 +1186,9 @@ async function telaLeitor(id) {
 }
 
 // ---------- conexão com a OpenAI ----------
-async function telaConexao() {
+async function telaConexao(codigo) {
+  const codigoBM = /^bm_[0-9a-f]{64}$/.test(codigo || "") ? codigo : null;
+  if (codigo) history.replaceState(null, "", "#/conexao"); // o código não fica no histórico
   tela(h("div", { class: "carregando" }, "Verificando conexão…"));
   let status = { conectado: false };
   try { status = await chamar("status"); } catch (e) { aviso(e.message, "erro"); }
@@ -1294,26 +1329,385 @@ async function telaConexao() {
       h("p", {}, h("b", {}, "Dica: "), "o modelo mais novo e mais forte da lista dá a melhor tradução e posiciona melhor os balões. Os menores (mini) são mais rápidos e gastam menos do seu limite.")),
     btnSalvar);
 
-  tela(h("h1", {}, "Conexão com a IA"),
+  tela(h("h1", {}, "Conexões"),
     h("div", { class: "grade-conexao" },
       h("div", { class: "coluna" }, cartaoGpt, cartaoChave, escolha),
-      formModelo));
+      h("div", { class: "coluna" }, cartaoBetterManga(codigoBM), formModelo)));
+}
+
+// ---------- links públicos (JSON im1, im2…) e Better Mangá ----------
+const BM_SITE = "https://bettermanga.net";
+const TIPOS_BM = ["Manhwa", "Manga", "Manhua", "Webtoon", "Comic", "HQ", "Shoujo", "Yaoi", "Yuri", "Hentai", "English", "One-shot", "Doujinshi"];
+const TIPO_PARA_BM = { manhwa: "Manhwa", manga: "Manga", manhua: "Manhua", comic: "Comic", outro: "Comic" };
+const STATUS_BM = ["Em andamento", "Completo", "Hiato", "Cancelado"];
+// Gêneros do comix.to (inglês) no nome usado no Better Mangá.
+const GENEROS_PT = {
+  action: "Ação", adventure: "Aventura", comedy: "Comédia", drama: "Drama", fantasy: "Fantasia", romance: "Romance",
+  "martial arts": "Artes Marciais", "school life": "Vida escolar", isekai: "Isekai", reincarnation: "Reencarnação",
+  regression: "Regressão", "slice of life": "Cotidiano", supernatural: "Sobrenatural", magic: "Magia", mystery: "Mistério",
+  horror: "Terror", psychological: "Psicológico", historical: "Histórico", "sci-fi": "Ficção Científica",
+  "science fiction": "Ficção Científica", sports: "Esportes", thriller: "Suspense", tragedy: "Tragédia", harem: "Harém",
+  ecchi: "Ecchi", seinen: "Seinen", shounen: "Shounen", shoujo: "Shoujo", josei: "Josei", murim: "Murim",
+  cultivation: "Cultivo", "video games": "Video Games", system: "Sistema", survival: "Sobrevivência",
+  apocalypse: "Apocalipse", "post-apocalyptic": "Apocalipse", demons: "Demônios", dungeon: "Dungeon", crime: "Crime",
+  "urban fantasy": "Fantasia Urbana", "dark fantasy": "Fantasia Sombria", "time travel": "Viagem no Tempo", gore: "Gore",
+  military: "Militar", music: "Música", cooking: "Gastronomia", medical: "Médico", mecha: "Mecha", monsters: "Monstros",
+  vampires: "Vampiros", villainess: "Vilã", revenge: "Vingança", adaptation: "Adaptação", "full color": "Full color",
+  "long strip": "Long strip", "web comic": "Web Comic",
+};
+const generosPt = (lista) => [...new Set((lista || []).map((g) => GENEROS_PT[String(g).trim().toLowerCase()] || String(g).trim()).filter(Boolean))];
+const linkObraBM = (slug) => `${BM_SITE}/obra/${encodeURIComponent(slug)}`;
+const nomeArquivo = (s) => String(s || "obra").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase()
+  .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "obra";
+const numArquivo = (n) => { const [i, d] = String(Number(n)).split("."); return i.padStart(3, "0") + (d ? "." + d : ""); };
+const jsonLinks = (links) => JSON.stringify(links, null, 2);
+
+function salvarComo(conteudo, nome, tipo = "application/json") {
+  globalThis.TDOCore.salvarArquivo(conteudo instanceof Blob ? conteudo : new Blob([conteudo], { type: tipo }), nome);
+}
+async function copiar(texto, campo) {
+  try { await navigator.clipboard.writeText(texto); aviso("Copiado!"); }
+  catch { if (campo) { campo.focus(); campo.select(); } aviso("Selecionei o texto: use o copiar do celular.", "erro"); }
+}
+
+// JSON de um capítulo: {"im1": "link", "im2": "link", …}, na ordem das páginas.
+function painelJsonCapitulo(cap, obra) {
+  const saida = h("div", { class: "form sem-margem" });
+  const gerar = async (usarOriginal = false) => {
+    saida.replaceChildren(h("p", { class: "sub" }, "Publicando as páginas e gerando os links…"));
+    try {
+      const r = await chamar("publicar_capitulo", { capitulo_id: cap.id, usar_original: usarOriginal });
+      if (!r.ok) {
+        const btnOrig = h("button", { class: "btn" }, "Usar a original nessas páginas");
+        btnOrig.onclick = () => gerar(true);
+        saida.replaceChildren(
+          h("p", { class: "alerta" }, `Faltam traduzir as páginas ${r.faltando.join(", ")}.`),
+          h("p", { class: "sub" }, "Traduza e salve essas páginas, ou use a imagem original nelas (bom para páginas sem texto)."),
+          h("div", { class: "linha" }, btnOrig));
+        return;
+      }
+      const texto = jsonLinks(r.json);
+      const area = h("textarea", { class: "json-links", rows: Math.min(14, r.paginas.length + 2), readonly: true, spellcheck: "false" }, texto);
+      const btnCopiar = h("button", { class: "btn primario" }, "📋 Copiar JSON");
+      btnCopiar.onclick = () => copiar(texto, area);
+      const btnBaixar = h("button", { class: "btn" }, "⬇ Baixar .json");
+      btnBaixar.onclick = () => salvarComo(texto, `${nomeArquivo(obra.titulo)}-cap-${numArquivo(cap.numero)}.json`);
+      saida.replaceChildren(
+        h("p", { class: "sub" }, `${r.paginas.length} página(s): im1 é a primeira.`,
+          r.faltando?.length ? ` As páginas ${r.faltando.join(", ")} estão com a imagem original.` : ""),
+        area,
+        h("div", { class: "linha" }, btnCopiar, btnBaixar),
+        h("p", { class: "dica" }, "Os links são públicos e fixos. Se refizer a tradução, gere de novo: o endereço continua o mesmo e a imagem é trocada."));
+    } catch (e) { saida.replaceChildren(h("p", { class: "alerta" }, e.message)); }
+  };
+  gerar();
+  return h("section", { class: "cartao form" }, h("h2", {}, `JSON dos links — Cap. ${Number(cap.numero)}`), saida);
+}
+
+// JSON de todos os capítulos da obra (um arquivo por capítulo; dá para baixar tudo num ZIP).
+function painelJsonObra(obra, caps) {
+  const ordenados = [...caps].sort((a, b) => Number(a.numero) - Number(b.numero));
+  const usarOriginal = h("input", { type: "checkbox" });
+  const btn = h("button", { class: "btn primario", disabled: !ordenados.length }, `Gerar JSON de ${ordenados.length} capítulo(s)`);
+  const btnZip = h("button", { class: "btn", hidden: true }, "⬇ Baixar todos (.zip)");
+  const prog = barraProgresso();
+  prog.hidden = true;
+  const lista = h("div", { class: "lista-json" });
+  const prontos = [];
+  const linhaCap = (c, ...resto) => h("div", { class: "item-json" }, h("strong", {}, `Cap. ${Number(c.numero)}`), ...resto);
+  btn.onclick = async () => {
+    btn.disabled = true; btnZip.hidden = true; prog.hidden = false;
+    lista.replaceChildren(); prontos.length = 0;
+    for (const [i, c] of ordenados.entries()) {
+      prog.definir(i / ordenados.length, `Cap. ${Number(c.numero)} (${i + 1}/${ordenados.length})…`);
+      try {
+        const r = await chamar("publicar_capitulo", { capitulo_id: c.id, usar_original: usarOriginal.checked });
+        if (!r.ok) { lista.append(linhaCap(c, h("span", { class: "aviso-item" }, `faltam as páginas ${r.faltando.join(", ")}`))); continue; }
+        const texto = jsonLinks(r.json);
+        const nome = `${nomeArquivo(obra.titulo)}-cap-${numArquivo(c.numero)}.json`;
+        prontos.push({ nome, texto });
+        const bc = h("button", { class: "btn", title: "Copiar" }, "📋");
+        bc.onclick = () => copiar(texto);
+        const bb = h("button", { class: "btn", title: "Baixar" }, "⬇");
+        bb.onclick = () => salvarComo(texto, nome);
+        lista.append(linhaCap(c, h("small", { class: "estica" }, `${r.paginas.length} páginas`), bc, bb));
+      } catch (e) { lista.append(linhaCap(c, h("span", { class: "aviso-item" }, e.message))); }
+    }
+    prog.definir(1, `${prontos.length} de ${ordenados.length} capítulo(s) com JSON.`);
+    btnZip.hidden = !prontos.length;
+    btn.disabled = false;
+  };
+  btnZip.onclick = async () => {
+    const zip = new globalThis.TDOCore.Zip();
+    for (const p of prontos) await zip.adicionar(p.nome, new Blob([p.texto], { type: "application/json" }));
+    salvarComo(zip.gerar(), `${nomeArquivo(obra.titulo)}-json.zip`);
+  };
+  return h("section", { class: "cartao form" },
+    h("h2", {}, "JSON dos links (todos os capítulos)"),
+    h("p", { class: "sub" }, "Um JSON por capítulo, só com os links das páginas traduzidas: {\"im1\": \"…\", \"im2\": \"…\"}."),
+    h("label", { class: "check" }, usarOriginal, "nas páginas sem tradução, usar a imagem original"),
+    h("div", { class: "linha" }, btn, btnZip), prog, lista);
+}
+
+// Cartão em Conexões: liga com o código gerado no painel do Better Mangá (vem pronto no link #/conexao/bm_…).
+function cartaoBetterManga(codigoRecebido) {
+  const estado = h("p", { class: "estado" }, "Verificando…");
+  const corpo = h("div", { class: "form sem-margem" });
+  const cartao = h("section", { class: `cartao form${codigoRecebido ? " destaque" : ""}` }, h("h2", {}, "Seu site Better Mangá"), estado, corpo);
+  const linkPainel = () => h("a", { class: "btn", href: `${BM_SITE}/admin/tradutor`, target: "_blank", rel: "noopener" }, "Painel do Better Mangá ↗");
+  const montar = async () => {
+    let st = { ligado: false };
+    try { st = await chamar("bettermanga_status"); } catch (e) { aviso(e.message, "erro"); }
+    if (st.ligado && !codigoRecebido) {
+      estado.className = `estado ${st.problema ? "" : "ok"}`;
+      estado.textContent = st.problema ? "⚠ A ligação parou de funcionar" : `● Ligado${st.admin ? ` — conta ${st.admin}` : ""}`;
+      const btnDesligar = h("button", { class: "btn perigo", type: "button" }, "Desligar");
+      btnDesligar.onclick = async () => {
+        if (!confirm("Desligar o Better Mangá deste site? As obras que já estão lá continuam no ar.")) return;
+        const fim = botaoCarregando(btnDesligar, "Desligando…");
+        try { await chamar("bettermanga_desligar"); aviso("Better Mangá desligado."); montar(); } catch (e) { aviso(e.message, "erro"); fim(); }
+      };
+      corpo.replaceChildren(
+        st.problema
+          ? h("p", { class: "alerta" }, st.problema)
+          : h("p", { class: "sub" }, `${st.obras ?? 0} obra(s) do Tradutor no site. Envie pela página de cada obra: 🚀 Enviar ao Better Mangá.`),
+        h("div", { class: "linha" }, linkPainel(), btnDesligar));
+      return;
+    }
+    estado.className = "estado";
+    estado.textContent = st.ligado ? "● Ligado (o código novo vai substituir o atual)" : "○ Não ligado";
+    const campo = h("input", { placeholder: "bm_…", autocomplete: "off", spellcheck: "false", value: codigoRecebido || "" });
+    const btn = h("button", { class: "btn primario", type: "submit" }, codigoRecebido ? "Confirmar ligação" : "Ligar");
+    corpo.replaceChildren(h("form", {
+      class: "form sem-margem",
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        if (!campo.value.trim()) return aviso("Cole o código de ligação do Better Mangá.", "erro");
+        const fim = botaoCarregando(btn, "Ligando…");
+        try {
+          const r = await chamar("bettermanga_ligar", { codigo: campo.value.trim() });
+          aviso(`Better Mangá ligado${r.admin ? ` (conta ${r.admin})` : ""}!`);
+          codigoRecebido = null;
+          cartao.classList.remove("destaque");
+          montar();
+        } catch (e) { aviso(e.message, "erro"); fim(); }
+      },
+    },
+      h("div", { class: "explica" }, h("ol", {},
+        h("li", {}, "No Better Mangá, entre com a conta de administrador e abra ", h("b", {}, "Painel → Tradutor de Obras"), "."),
+        h("li", {}, "Toque em ", h("b", {}, "Ligar ao Tradutor"), ": esta página abre com o código preenchido."),
+        h("li", {}, "Confirme aqui. Depois é só usar o 🚀 Enviar ao Better Mangá em cada obra."))),
+      h("label", {}, "Código de ligação", campo),
+      h("div", { class: "linha" }, btn, linkPainel())));
+    if (codigoRecebido) setTimeout(() => cartao.scrollIntoView({ behavior: "smooth", block: "center" }), 50);
+  };
+  montar();
+  return cartao;
+}
+
+// Lista de obras do Better Mangá (para juntar a obra do Tradutor com uma que já está no site).
+function listaSeries(lista, aoEscolher) {
+  if (!lista?.length) return h("p", { class: "sub" }, "Nenhuma obra encontrada.");
+  return h("div", { class: "lista-json" }, lista.map((s) => {
+    const b = h("button", { class: "btn", type: "button", disabled: !!s.ligada }, s.ligada ? "já ligada a outra" : "Juntar com esta");
+    b.onclick = () => aoEscolher(s);
+    return h("div", { class: "item-json" },
+      s.capa ? h("img", { src: s.capa, alt: "", class: "mini-capa", referrerpolicy: "no-referrer", loading: "lazy" }) : null,
+      h("div", { class: "nome-import" },
+        h("a", { href: linkObraBM(s.slug), target: "_blank", rel: "noopener" }, s.titulo),
+        h("small", {}, `${s.tipo} · ${s.capitulos} cap. · ${s.publicada ? "publicada" : "rascunho"}`)),
+      b);
+  }));
+}
+
+// Painel da obra: envia a obra (se precisar) e os capítulos marcados, um por vez.
+function painelBetterManga(obra, caps, capInicial = null) {
+  const caixa = h("section", { class: "cartao form" }, h("h2", {}, "🚀 Enviar ao Better Mangá"), h("p", { class: "sub" }, "Verificando a ligação…"));
+  const parar = (msg, ...extra) => caixa.replaceChildren(h("h2", {}, "🚀 Enviar ao Better Mangá"), h("p", { class: "alerta" }, msg), ...extra);
+  (async () => {
+    let st;
+    try { st = await chamar("bettermanga_status"); } catch (e) { return parar(e.message); }
+    if (!st.ligado || st.problema) {
+      return parar(st.problema || "O Better Mangá ainda não está ligado a este site.",
+        h("div", { class: "linha" }, h("a", { class: "btn primario", href: "#/conexao" }, "Ligar o Better Mangá")));
+    }
+    let info;
+    try { info = await chamar("bettermanga_obra", { obra_id: obra.id }); } catch (e) { return parar(e.message); }
+    formEnvio(caixa, obra, caps, info, capInicial);
+  })();
+  return caixa;
+}
+
+function formEnvio(caixa, obra, caps, info, capInicial) {
+  const serie = info.serie;
+  const noSite = new Set((info.numeros || []).map(Number));
+  const doTradutor = new Set((info.do_tradutor || []).map(Number));
+  let juntarCom = null;
+
+  const f = {
+    titulo: h("input", { value: serie?.titulo || obra.titulo || "", maxlength: 200 }),
+    alt: h("input", { value: obra.titulo_alternativo || "", placeholder: "Separe com vírgula" }),
+    sinopse: h("textarea", { rows: 4, placeholder: "Sinopse que aparece no site" }, obra.descricao || ""),
+    tipo: h("select", {}, TIPOS_BM.map((t) => h("option", { value: t, selected: t === (serie?.tipo || TIPO_PARA_BM[obra.tipo] || "Comic") }, t))),
+    status: h("select", {}, STATUS_BM.map((x) => h("option", { value: x, selected: x === (serie?.status || "Em andamento") }, x))),
+    generos: h("input", { value: generosPt(obra.generos).join(", "), placeholder: "Ação, Fantasia, Romance" }),
+  };
+  const lerDados = () => ({
+    titulo: f.titulo.value.trim(), alternativos: f.alt.value.trim(), sinopse: f.sinopse.value.trim(),
+    tipo: f.tipo.value, status: f.status.value,
+    generos: f.generos.value.split(/[,;]+/).map((g) => g.trim()).filter(Boolean),
+  });
+  const camposObra = h("div", { class: "form sem-margem" },
+    h("label", {}, "Título no site", f.titulo),
+    h("label", {}, "Títulos alternativos", f.alt),
+    h("label", {}, "Sinopse", f.sinopse),
+    h("div", { class: "grade2" }, h("label", {}, "Formato", f.tipo), h("label", {}, "Situação", f.status)),
+    h("label", {}, "Gêneros", h("small", {}, "Separados por vírgula, com os nomes do site."), f.generos));
+
+  const juntarInfo = h("p", { class: "estado ok", hidden: true });
+  const conflito = h("div", { class: "conflito", hidden: true });
+  const escolher = (s) => {
+    juntarCom = s;
+    conflito.hidden = true;
+    camposObra.hidden = true;
+    const cancelar = h("button", { class: "link", type: "button" }, "cancelar");
+    cancelar.onclick = () => { juntarCom = null; juntarInfo.hidden = true; camposObra.hidden = false; };
+    juntarInfo.replaceChildren("Vai juntar com: ", h("b", {}, s.titulo), ` (${s.capitulos} cap. no site) `, cancelar);
+    juntarInfo.hidden = false;
+  };
+  const mostrarConflito = (lista, motivo) => {
+    conflito.replaceChildren(
+      h("p", { class: "alerta" }, motivo || "Já existe obra com esse nome no Better Mangá."),
+      h("p", { class: "sub" }, "Junte com a que já está lá (os capítulos entram nela) ou mude o título e envie de novo."),
+      listaSeries(lista, escolher));
+    conflito.hidden = false;
+    conflito.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const atualizar = h("input", { type: "checkbox" });
+  const topo = h("div", { class: "form sem-margem" });
+  if (serie) {
+    camposObra.hidden = true;
+    atualizar.onchange = () => { camposObra.hidden = !atualizar.checked; };
+    topo.append(
+      h("p", { class: "estado ok" }, "● Já está no site: ", h("a", { href: linkObraBM(serie.slug), target: "_blank", rel: "noopener" }, `${serie.titulo} ↗`)),
+      h("p", { class: "sub" }, `${serie.publicada ? "Publicada" : "Rascunho (só a equipe vê)"} · ${serie.capitulos} capítulo(s) lá · ${serie.tipo}`),
+      h("label", { class: "check" }, atualizar, "atualizar os dados da obra lá (título, sinopse, capa, formato, gêneros)"));
+  } else {
+    const campoBusca = h("input", { placeholder: "Nome da obra no Better Mangá", value: obra.titulo || "" });
+    const resultados = h("div", {});
+    const btnBuscar = h("button", { class: "btn", type: "button" }, "Procurar");
+    btnBuscar.onclick = async () => {
+      const fim = botaoCarregando(btnBuscar, "Procurando…");
+      try { resultados.replaceChildren(listaSeries((await chamar("bettermanga_buscar", { busca: campoBusca.value })).obras, escolher)); }
+      catch (e) { aviso(e.message, "erro"); }
+      fim();
+    };
+    topo.append(
+      h("p", { class: "sub" }, "A obra ainda não está no site: vai entrar como obra nova com estes dados (dá para mudar depois no painel de lá)."),
+      h("details", { class: "juntar" }, h("summary", {}, "A obra já existe no Better Mangá com outro nome? Junte com ela"),
+        h("div", { class: "linha" }, campoBusca, btnBuscar), resultados),
+      juntarInfo);
+  }
+
+  const ordenados = [...caps].sort((a, b) => Number(a.numero) - Number(b.numero));
+  const marcas = new Map();
+  const listaCaps = h("div", { class: "lista-envio" }, ordenados.map((c) => {
+    const n = Number(c.numero);
+    const total = c.paginas.length;
+    const prontas = c.paginas.filter((p) => PRONTAS.includes(p.status)).length;
+    const marcado = capInicial ? c.id === capInicial : (!noSite.has(n) && total > 0 && prontas === total);
+    const chk = h("input", { type: "checkbox", checked: marcado });
+    marcas.set(c.id, chk);
+    return h("label", { class: "item-envio" }, chk,
+      h("span", { class: "nome-import" }, `Cap. ${n}`, c.titulo ? ` — ${c.titulo}` : ""),
+      h("small", {}, `${prontas}/${total} traduzidas`),
+      noSite.has(n) ? h("span", { class: `selo-site${doTradutor.has(n) ? "" : " outro"}` }, doTradutor.has(n) ? "no site" : "no site (outra fonte)") : null);
+  }));
+  const marcarTodos = h("button", { class: "link", type: "button" }, "marcar todos");
+  marcarTodos.onclick = () => marcas.forEach((m) => { m.checked = true; });
+  const desmarcar = h("button", { class: "link", type: "button" }, "desmarcar");
+  desmarcar.onclick = () => marcas.forEach((m) => { m.checked = false; });
+
+  const publicar = h("input", { type: "checkbox", checked: true });
+  const substituir = h("input", { type: "checkbox" });
+  const original = h("input", { type: "checkbox" });
+  const btn = h("button", { class: "btn primario" }, "🚀 Enviar");
+  const prog = barraProgresso();
+  prog.hidden = true;
+  const log = h("ul", { class: "log-envio" });
+  const fimBox = h("div", {});
+
+  btn.onclick = async () => {
+    const escolhidos = ordenados.filter((c) => marcas.get(c.id).checked);
+    const enviarObra = !serie || atualizar.checked || !!juntarCom;
+    if (!escolhidos.length && !enviarObra) return aviso("Marque pelo menos um capítulo.", "erro");
+    btn.disabled = true; prog.hidden = false;
+    log.replaceChildren(); fimBox.replaceChildren();
+    let atual = serie, enviados = 0, problemas = 0;
+    try {
+      if (enviarObra) {
+        prog.definir(0, "Enviando a obra…");
+        const r = await chamar("bettermanga_enviar_obra", { obra_id: obra.id, serie_id: juntarCom?.id || null, atualizar: atualizar.checked, dados: lerDados() });
+        if (r.ok === false && r.conflito) { prog.hidden = true; btn.disabled = false; return mostrarConflito(r.conflito, r.motivo); }
+        atual = r.serie;
+        log.append(h("li", { class: "ok" }, r.criada ? `Obra criada no site: ${atual.titulo}` : r.ligada ? `Obra juntada com: ${atual.titulo}` : "Dados da obra atualizados."));
+      }
+      for (const [i, c] of escolhidos.entries()) {
+        prog.definir(i / escolhidos.length, `Cap. ${Number(c.numero)} (${i + 1}/${escolhidos.length})…`);
+        try {
+          const r = await chamar("bettermanga_enviar_capitulo", { capitulo_id: c.id, publicar: publicar.checked, substituir: substituir.checked, usar_original: original.checked });
+          if (r.ok === false) { problemas++; log.append(h("li", { class: "erro" }, `Cap. ${r.numero}: faltam traduzir as páginas ${r.faltando.join(", ")}.`)); continue; }
+          atual = r.serie || atual;
+          if (r.adicionados) { enviados++; log.append(h("li", { class: "ok" }, `Cap. ${r.numero}: enviado (${r.paginas} páginas)${publicar.checked ? "" : " como rascunho"}.`)); }
+          else if (r.atualizados) { enviados++; log.append(h("li", { class: "ok" }, `Cap. ${r.numero}: substituído (${r.paginas} páginas).`)); }
+          else log.append(h("li", {}, `Cap. ${r.numero}: ${r.pulados?.[0]?.motivo || "não mudou"}${substituir.checked ? "" : " (marque “substituir” para trocar)"}.`));
+        } catch (e) {
+          problemas++;
+          log.append(h("li", { class: "erro" }, `Cap. ${Number(c.numero)}: ${e.message}`));
+          if (/ligação|Ligue o Better|reconheceu/i.test(e.message)) break;
+        }
+      }
+      prog.definir(1, `Pronto: ${enviados} capítulo(s) enviados${problemas ? ` · ${problemas} com problema` : ""}.`);
+      if (atual) {
+        fimBox.replaceChildren(h("div", { class: "linha" },
+          h("a", { class: "btn sucesso", href: linkObraBM(atual.slug), target: "_blank", rel: "noopener" }, "Ver no Better Mangá ↗"),
+          atual.publicada ? null : h("small", {}, "A obra está como rascunho: os leitores só veem quando for publicada.")));
+      }
+      aviso(problemas ? `Enviado com ${problemas} problema(s): veja a lista.` : "Enviado ao Better Mangá!", problemas ? "erro" : "");
+    } catch (e) {
+      aviso(e.message, "erro");
+      log.append(h("li", { class: "erro" }, e.message));
+    }
+    btn.disabled = false;
+  };
+
+  caixa.replaceChildren(
+    h("h2", {}, "🚀 Enviar ao Better Mangá"),
+    topo, camposObra, conflito,
+    h("div", { class: "linha entre" }, h("b", {}, "Capítulos"), h("span", {}, marcarTodos, " · ", desmarcar)),
+    listaCaps,
+    h("label", { class: "check" }, publicar, "publicar no site (os leitores veem a obra e os capítulos)"),
+    h("label", { class: "check" }, substituir, "substituir os capítulos que já estão lá (só os enviados por aqui)"),
+    h("label", { class: "check" }, original, "nas páginas sem tradução, usar a imagem original"),
+    h("p", { class: "dica" }, "As páginas vão como links do armazenamento público do Tradutor; o Better Mangá guarda só os links."),
+    btn, prog, log, fimBox);
 }
 
 // ---------- rotas ----------
 async function rotear() {
   if (!usuario) return telaLogin();
   $("#topo").hidden = false;
-  const [, rota, id] = (location.hash || "#/obras").replace(/^#\//, "/").split("/");
+  const [, rota, id, extra, extra2] = (location.hash || "#/obras").replace(/^#\//, "/").split("/");
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("ativo", a.dataset.nav === (rota === "conexao" ? "conexao" : "obras")));
   window.onresize = null;
   try {
     if (rota === "importar") await telaImportar(id);
-    else if (rota === "obra" && id) await telaObra(id);
+    else if (rota === "obra" && id) await telaObra(id, extra === "enviar" ? (extra2 || true) : null);
     else if (rota === "capitulo" && id) await telaCapitulo(id);
     else if (rota === "pagina" && id) await telaPagina(id);
     else if (rota === "ler" && id) await telaLeitor(id);
-    else if (rota === "conexao") await telaConexao();
+    else if (rota === "conexao") await telaConexao(id);
     else await telaObras();
   } catch (e) {
     tela(h("div", { class: "cartao vazio" }, h("p", {}, "Algo deu errado: " + e.message), h("a", { class: "btn", href: "#/obras" }, "Voltar")));

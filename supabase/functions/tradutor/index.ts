@@ -9,6 +9,10 @@
 //   usar_provedor    { provedor: "api"|"chatgpt" }
 //   listar_modelos                           -> { modelos, recomendados }
 //   traduzir         { pagina_id, modelo?, idioma_destino? }
+//   publicar_capitulo { capitulo_id, usar_original? } -> { paginas:[links], json:{im1,im2,…} } (links públicos fixos)
+//   bettermanga_ligar { codigo } / bettermanga_status / bettermanga_desligar
+//   bettermanga_obra { obra_id } / bettermanga_buscar { busca }
+//   bettermanga_enviar_obra { obra_id, dados, serie_id?, atualizar? } / bettermanga_enviar_capitulo { capitulo_id, publicar, substituir, usar_original }
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose@5";
 
@@ -383,6 +387,145 @@ async function receberPagina(req: Request) {
   return json({ ok: true });
 }
 
+// ---------- links públicos (JSON im1, im2…) ----------
+// Cada página tem um caminho fixo no bucket público; republicar troca o arquivo e mantém o link.
+// O "?v=" muda quando a tradução muda, para ninguém ficar com a imagem antiga em cache.
+const PUBLICAS = "publicas";
+const PRIVADO = "obras";
+function versao(txt: string) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < txt.length; i++) { h ^= txt.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36);
+}
+const linkPublico = (path: string, origem: string) =>
+  `${Deno.env.get("SUPABASE_URL")}/storage/v1/object/public/${PUBLICAS}/${path}?v=${versao(origem)}`;
+const extDe = (path: string) => (path.match(/\.([a-z0-9]+)$/i)?.[1] || "jpg").toLowerCase();
+// Só mexe em arquivos da pasta da própria conta (os caminhos ficam em tabelas que o usuário pode editar).
+function daConta(path: unknown, userId: string): string {
+  const p = String(path || "");
+  if (!p.startsWith(`${userId}/`) || p.includes("..")) throw new Error("Arquivo de outra conta: atualize a página e tente de novo.");
+  return p;
+}
+// Capa de fora: só https público (nada de endereço interno), sem seguir redirecionamentos.
+function linkExternoSeguro(url: string) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && !/^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.|\[)/i.test(u.hostname) && !u.hostname.endsWith(".internal");
+  } catch { return false; }
+}
+
+async function emParalelo<T>(tarefas: (() => Promise<T>)[], limite: number): Promise<T[]> {
+  const res: T[] = new Array(tarefas.length);
+  let i = 0;
+  const trabalhar = async () => { while (i < tarefas.length) { const k = i++; res[k] = await tarefas[k](); } };
+  await Promise.all(Array.from({ length: Math.min(limite, tarefas.length) }, trabalhar));
+  return res;
+}
+
+async function copiarParaPublico(origem: string, destino: string) {
+  await admin.storage.from(PUBLICAS).remove([destino]);
+  const { error } = await admin.storage.from(PRIVADO).copy(origem, destino, { destinationBucket: PUBLICAS });
+  if (!error) return;
+  // plano B: baixa do bucket privado e envia ao público
+  const { data: blob, error: e2 } = await admin.storage.from(PRIVADO).download(origem);
+  if (e2 || !blob) throw new Error(`Não consegui publicar ${origem.split("/").pop()}: ${error.message}`);
+  const { error: e3 } = await admin.storage.from(PUBLICAS).upload(destino, blob, { contentType: blob.type || "image/jpeg", upsert: true });
+  if (e3) throw new Error(`Não consegui publicar ${origem.split("/").pop()}: ${e3.message}`);
+}
+
+// Copia as páginas do capítulo para o bucket público (só as que mudaram) e devolve os links em ordem.
+async function publicarCapitulo(userId: string, capId: string, usarOriginal = false) {
+  const { data: cap } = await admin.from("capitulos").select("id, user_id, obra_id, numero, titulo").eq("id", capId).maybeSingle();
+  if (!cap || cap.user_id !== userId) throw new Error("Capítulo não encontrado.");
+  const { data: pgs, error } = await admin.from("paginas")
+    .select("id, ordem, original_path, traduzida_path, publica_path, publica_origem").eq("capitulo_id", capId).order("ordem");
+  if (error) throw error;
+  if (!pgs?.length) throw new Error(`O capítulo ${Number(cap.numero)} não tem páginas.`);
+  const faltando = pgs.filter((p) => !p.traduzida_path).map((p) => p.ordem as number);
+  if (faltando.length && !usarOriginal) return { cap, faltando, paginas: null as string[] | null };
+  const paginas = await emParalelo(pgs.map((p) => async () => {
+    const origem = daConta(p.traduzida_path || p.original_path, userId);
+    const destino = `${userId}/${cap.obra_id}/${cap.id}/${p.id}.${extDe(origem)}`;
+    if (p.publica_origem !== origem || p.publica_path !== destino) {
+      await copiarParaPublico(origem, destino);
+      if (p.publica_path && p.publica_path !== destino) await admin.storage.from(PUBLICAS).remove([p.publica_path]);
+      await admin.from("paginas").update({ publica_path: destino, publica_origem: origem }).eq("id", p.id);
+    }
+    return linkPublico(destino, origem);
+  }), 6);
+  return { cap, faltando, paginas };
+}
+
+// Capa da obra com link público: a enviada para cá (copiada) ou a de fora (baixada; se não der, o link original).
+async function publicarCapa(userId: string, obra: any): Promise<string | null> {
+  if (obra.capa_path) {
+    const origem = daConta(obra.capa_path, userId);
+    const destino = `${userId}/${obra.id}/capa.${extDe(origem)}`;
+    if (obra.capa_publica_origem !== origem || !obra.capa_publica) {
+      await copiarParaPublico(origem, destino);
+      await admin.from("obras").update({ capa_publica: linkPublico(destino, origem), capa_publica_origem: origem }).eq("id", obra.id);
+    }
+    return linkPublico(destino, origem);
+  }
+  if (!obra.capa_url) return null;
+  if (obra.capa_publica && obra.capa_publica_origem === obra.capa_url) return obra.capa_publica;
+  if (!linkExternoSeguro(obra.capa_url)) return null;
+  try {
+    const r = await fetch(obra.capa_url, { redirect: "manual", signal: AbortSignal.timeout(15000), headers: { "User-Agent": "Mozilla/5.0 (Tradutor de Obras)" } });
+    const tipo = (r.headers.get("content-type") || "").split(";")[0].trim();
+    if (r.ok && EXT[tipo]) {
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      if (bytes.length > 100 && bytes.length < 10 * 1024 * 1024) {
+        const destino = `${userId}/${obra.id}/capa.${EXT[tipo]}`;
+        const { error } = await admin.storage.from(PUBLICAS).upload(destino, bytes, { contentType: tipo, upsert: true });
+        if (!error) {
+          const link = linkPublico(destino, obra.capa_url);
+          await admin.from("obras").update({ capa_publica: link, capa_publica_origem: obra.capa_url }).eq("id", obra.id);
+          return link;
+        }
+      }
+    }
+  } catch { /* fica com o link de fora */ }
+  return obra.capa_url;
+}
+
+// ---------- Better Mangá (bettermanga.net) ----------
+// O painel do Better Mangá gera o código de ligação; aqui ele fica guardado só no servidor.
+const BM_SITE = "https://bettermanga.net";
+const BM_RPC = "https://olaqyjeicgopgolgidig.supabase.co/rest/v1/rpc/tradutor_envio";
+const BM_CHAVE = "sb_publishable_SJco4f_-TAVlgsJkGNIhNQ_VI40Ubey";
+
+async function bm(codigo: string, acao: string, dados: Record<string, unknown> = {}) {
+  let r: Response;
+  try {
+    r = await fetch(BM_RPC, {
+      method: "POST",
+      headers: { apikey: BM_CHAVE, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ p_codigo: codigo, p_acao: acao, p_dados: dados }),
+      signal: AbortSignal.timeout(25000),
+    });
+  } catch (e) {
+    throw new Error(`Não consegui falar com o Better Mangá (${(e as Error).message}). Tente de novo.`);
+  }
+  const j = await lerResposta(r);
+  if (!r.ok) {
+    const msg = String(j?.message || j?.raw || r.statusText);
+    if (/desfeita|inválido/i.test(msg)) throw new Error("O Better Mangá não reconheceu a ligação (código revogado ou errado). Ligue de novo em Conexões → Better Mangá.");
+    throw new Error(`Better Mangá: ${msg}`);
+  }
+  return j as any;
+}
+async function codigoBM(userId: string) {
+  const { data } = await admin.from("bettermanga_conexoes").select("codigo").eq("user_id", userId).maybeSingle();
+  if (!data?.codigo) throw new Error("Ligue o Better Mangá primeiro (Conexões → Better Mangá).");
+  return data.codigo as string;
+}
+async function obraDoUsuario(userId: string, obraId: unknown) {
+  const { data: obra } = await admin.from("obras").select("*").eq("id", String(obraId || "")).maybeSingle();
+  if (!obra || obra.user_id !== userId) throw new Error("Obra não encontrada.");
+  return obra as any;
+}
+
 // ---------- servidor ----------
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -628,7 +771,7 @@ Deno.serve(async (req) => {
       await admin.from("paginas").update({ status: "traduzindo", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id);
 
       try {
-        const { data: url, error: e2 } = await admin.storage.from("obras").createSignedUrl(pagina.original_path, 900);
+        const { data: url, error: e2 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.original_path, user.id), 900);
         if (e2 || !url) throw new Error("Não consegui abrir a imagem original.");
         const sistema = promptSistema({
           tipo: obra?.tipo || "manhwa", origem: obra?.idioma_origem || "auto", destino,
@@ -660,8 +803,8 @@ Deno.serve(async (req) => {
       const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
       const obra: any = (pagina.capitulos as any)?.obras;
       const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
-      const { data: u1 } = await admin.storage.from("obras").createSignedUrl(pagina.original_path, 900);
-      const { data: u2 } = await admin.storage.from("obras").createSignedUrl(pagina.traduzida_path, 900);
+      const { data: u1 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.original_path, user.id), 900);
+      const { data: u2 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.traduzida_path, user.id), 900);
       if (!u1 || !u2) throw new Error("Não consegui abrir as imagens da página.");
       const sistema = promptRevisao({ destino: obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)", glossario: obra?.glossario || "", baloes: (pagina.baloes as any[]) || [] });
       const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Revise a página traduzida e devolva só o JSON.", [u1.signedUrl, u2.signedUrl]);
@@ -674,6 +817,102 @@ Deno.serve(async (req) => {
       }));
       const faltando = (Array.isArray(r.faltando) ? r.faltando : []).map(normalizarBalao).filter((b: any) => b.traducao.trim());
       return json({ ok: !!r.ok && !problemas.length && !faltando.length, nota: Number(r.nota) || null, problemas, faltando, modelo });
+    }
+
+    if (acao === "publicar_capitulo") {
+      const r = await publicarCapitulo(user.id, String(corpo.capitulo_id || ""), !!corpo.usar_original);
+      if (!r.paginas) return json({ ok: false, faltando: r.faltando, numero: Number(r.cap.numero) });
+      const links = Object.fromEntries(r.paginas.map((u, i) => [`im${i + 1}`, u]));
+      return json({ ok: true, numero: Number(r.cap.numero), titulo: r.cap.titulo, paginas: r.paginas, json: links, faltando: r.faltando });
+    }
+
+    if (acao === "bettermanga_ligar") {
+      const codigo = String(corpo.codigo || "").trim();
+      if (!/^bm_[0-9a-f]{64}$/.test(codigo)) return json({ erro: "Código inválido. No painel do Better Mangá, abra Tradutor de Obras e toque em Ligar ao Tradutor." }, 400);
+      const s = await bm(codigo, "status");
+      if (!s.ok) return json({ erro: s.erro || "O Better Mangá recusou o código." }, 400);
+      const { error } = await admin.from("bettermanga_conexoes")
+        .upsert({ user_id: user.id, codigo, admin: s.admin || null, conectado_em: new Date().toISOString() });
+      if (error) throw error;
+      return json({ ok: true, admin: s.admin, obras: s.obras, site: BM_SITE });
+    }
+
+    if (acao === "bettermanga_status") {
+      const { data: c } = await admin.from("bettermanga_conexoes").select("codigo, admin, conectado_em").eq("user_id", user.id).maybeSingle();
+      if (!c) return json({ ligado: false, site: BM_SITE });
+      try {
+        const s = await bm(c.codigo, "status");
+        if (!s.ok) throw new Error(s.erro);
+        return json({ ligado: true, admin: s.admin || c.admin, obras: s.obras, capitulos: s.capitulos, desde: c.conectado_em, site: BM_SITE });
+      } catch (e) {
+        return json({ ligado: true, problema: (e as Error).message, admin: c.admin, desde: c.conectado_em, site: BM_SITE });
+      }
+    }
+
+    if (acao === "bettermanga_desligar") {
+      const { data: c } = await admin.from("bettermanga_conexoes").select("codigo").eq("user_id", user.id).maybeSingle();
+      if (c?.codigo) await bm(c.codigo, "desligar").catch(() => null);
+      await admin.from("bettermanga_conexoes").delete().eq("user_id", user.id);
+      return json({ ok: true });
+    }
+
+    if (acao === "bettermanga_obra") {
+      const codigo = await codigoBM(user.id);
+      const obra = await obraDoUsuario(user.id, corpo.obra_id);
+      const r = await bm(codigo, "consultar", { obra: obra.id });
+      if (!r.ok) return json({ erro: r.erro }, 400);
+      if (!r.serie && obra.bettermanga_serie) {
+        // a obra foi apagada (ou desligada) lá: esquece o link antigo
+        await admin.from("obras").update({ bettermanga_serie: null, bettermanga_slug: null }).eq("id", obra.id);
+      }
+      return json({ ...r, site: BM_SITE });
+    }
+
+    if (acao === "bettermanga_buscar") {
+      const codigo = await codigoBM(user.id);
+      const busca = String(corpo.busca || "").trim().slice(0, 100);
+      if (busca.length < 2) return json({ ok: true, obras: [] });
+      const r = await bm(codigo, "buscar", { busca });
+      if (!r.ok) return json({ erro: r.erro }, 400);
+      return json(r);
+    }
+
+    if (acao === "bettermanga_enviar_obra") {
+      const codigo = await codigoBM(user.id);
+      const obra = await obraDoUsuario(user.id, corpo.obra_id);
+      const d = corpo.dados || {};
+      const capa = await publicarCapa(user.id, obra);
+      const r = await bm(codigo, "obra", {
+        obra: obra.id,
+        serie: corpo.serie_id ? String(corpo.serie_id) : null,
+        atualizar: !!corpo.atualizar,
+        titulo: String(d.titulo || obra.titulo || "").trim().slice(0, 200),
+        alternativos: String(d.alternativos ?? obra.titulo_alternativo ?? "").slice(0, 1000),
+        sinopse: String(d.sinopse ?? obra.descricao ?? "").slice(0, 5000),
+        capa,
+        tipo: d.tipo || null,
+        status: d.status || null,
+        generos: Array.isArray(d.generos) ? d.generos.slice(0, 20).map((g: unknown) => String(g).slice(0, 40)) : [],
+      });
+      if (r.conflito) return json({ ok: false, conflito: r.conflito, motivo: r.erro });
+      if (!r.ok) return json({ erro: r.erro }, 400);
+      await admin.from("obras").update({ bettermanga_serie: r.serie.id, bettermanga_slug: r.serie.slug, bettermanga_em: new Date().toISOString() }).eq("id", obra.id);
+      return json({ ...r, site: BM_SITE });
+    }
+
+    if (acao === "bettermanga_enviar_capitulo") {
+      const codigo = await codigoBM(user.id);
+      const p = await publicarCapitulo(user.id, String(corpo.capitulo_id || ""), !!corpo.usar_original);
+      if (!p.paginas) return json({ ok: false, faltando: p.faltando, numero: Number(p.cap.numero) });
+      const r = await bm(codigo, "capitulos", {
+        obra: p.cap.obra_id, publicar: !!corpo.publicar, substituir: !!corpo.substituir,
+        capitulos: [{ numero: Number(p.cap.numero), titulo: p.cap.titulo || null, paginas: p.paginas }],
+      });
+      if (!r.ok) return json({ erro: r.erro }, 400);
+      if (r.adicionados || r.atualizados) {
+        await admin.from("capitulos").update({ bettermanga_em: new Date().toISOString(), bettermanga_paginas: p.paginas.length }).eq("id", p.cap.id);
+      }
+      return json({ ...r, numero: Number(p.cap.numero), paginas: p.paginas.length, site: BM_SITE });
     }
 
     return json({ erro: "Ação desconhecida." }, 400);

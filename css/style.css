@@ -245,3 +245,33 @@ details.cartao[open] summary { margin-bottom: 10px; }
 .seletor-fonte input { font-size: 13px; padding: 6px 8px; }
 .aviso-item { color: var(--destaque); font-weight: 600; margin: 0; }
 .aviso-item:empty { display: none; }
+
+/* links públicos (JSON) e Better Mangá */
+.json-links { width: 100%; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--fundo); color: var(--texto); border: 2px solid var(--borda); border-radius: 10px; padding: 10px; resize: vertical; white-space: pre; overflow: auto; }
+.dica { font-size: 13px; color: var(--suave); margin: 0; }
+.form.sem-margem { margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
+.lista-json { display: flex; flex-direction: column; gap: 6px; }
+.item-json { display: flex; align-items: center; gap: 8px; background: var(--fundo); border: 2px solid var(--borda); border-radius: 10px; padding: 8px 10px; }
+.item-json small { margin: 0; }
+.item-json .estica { flex: 1; }
+.item-json .btn { padding: 6px 10px; }
+.item-json .nome-import small { display: block; margin: 2px 0 0; }
+.mini-capa { width: 38px; height: 54px; object-fit: cover; border-radius: 6px; flex-shrink: 0; }
+.lista-envio { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow-y: auto; }
+.item-envio { flex-direction: row; align-items: center; gap: 8px; background: var(--fundo); border: 2px solid var(--borda); border-radius: 10px; padding: 8px 10px; cursor: pointer; color: var(--texto); font-weight: 500; }
+.item-envio small { margin: 0; white-space: nowrap; }
+.selo-site { align-self: flex-start; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px; background: rgba(60, 207, 142, 0.15); color: var(--verde); white-space: nowrap; }
+.item-envio .selo-site { align-self: center; }
+.selo-site.outro { background: rgba(255, 210, 63, 0.15); color: var(--amarelo); }
+.log-envio { margin: 0; padding-left: 20px; font-size: 14px; line-height: 1.6; max-height: 40vh; overflow: auto; }
+.log-envio:empty { display: none; }
+.log-envio .ok { color: var(--verde); }
+.log-envio .erro { color: var(--destaque); }
+.linha-bm { margin: 6px 0; font-size: 14px; color: var(--suave); }
+.linha.entre { justify-content: space-between; }
+.cartao.destaque { border-color: var(--amarelo); box-shadow: 0 0 0 3px rgba(255, 210, 63, 0.25); }
+.juntar summary { cursor: pointer; color: var(--amarelo); font-weight: 600; font-size: 14px; }
+.juntar[open] summary { margin-bottom: 8px; }
+.juntar .linha input { flex: 1; min-width: 160px; }
+.conflito { display: flex; flex-direction: column; gap: 8px; border: 2px dashed var(--amarelo); border-radius: 12px; padding: 12px; }
+.conflito p { margin: 0; }

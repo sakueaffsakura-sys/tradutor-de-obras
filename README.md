@@ -27,6 +27,27 @@ Site para traduzir **mangá, manhwa, manhua e comics** com IA da OpenAI (modelo 
 - **🔍 Revisar** (página, capítulo ou obra inteira): a IA compara original × traduzida, corrige tradução ruim, apaga sobras, adiciona texto que faltou e marca com ⚠ o que precisar de você.
 - **Fontes** (`fonts/` + `js/fontes.js`): fontes de quadrinho guardadas no repositório (Comic Neue, Bangers, Luckiest Guy, Patrick Hand, Kalam, Permanent Marker, Noto Sans — licenças OFL/Apache na pasta). O site só carrega as que a página usa; dá para escolher uma por obra ou por balão, e usar qualquer fonte do Google Fonts (fica no cache do navegador).
 
+## JSON dos links (im1, im2…)
+
+Na página do capítulo (ou da obra, para todos os capítulos), **{ } JSON dos links** publica as páginas traduzidas e gera
+`{"im1": "link", "im2": "link", …}`, só com os links, na ordem das páginas. Dá para copiar ou baixar o `.json`
+(na obra, também todos num ZIP). Os links ficam no bucket público `publicas`: cada página tem um endereço fixo, e
+refazer a tradução troca a imagem sem mudar o endereço (o `?v=` muda para ninguém ver a versão antiga em cache).
+
+## Better Mangá
+
+O Tradutor e o Better Mangá (bettermanga.net) ficam ligados por um código:
+
+1. No Better Mangá, como administrador: **Painel → Tradutor de Obras → Ligar ao Tradutor**. O site abre
+   `#/conexao/bm_…` aqui com o código; é só confirmar. (Ou cole o código em **Conexões → Seu site Better Mangá**.)
+2. Na página da obra, **🚀 Enviar ao Better Mangá**: a obra vai junto com a capa (ou é juntada com uma obra que já
+   está no site) e os capítulos marcados entram um por vez, publicados ou como rascunho.
+
+Lá a ligação fica na RPC `tradutor_envio` (migration `0067_tradutor_obras.sql` do Better Mangá), que aceita só
+páginas do armazenamento público deste projeto. **Desligar** aqui também revoga o código lá.
+
+Limite: as imagens são servidas por este projeto Supabase (plano grátis: 5 GB de tráfego por mês).
+
 ## Como funciona
 - `index.html`, `css/`, `js/` — site estático (GitHub Pages).
 - **Supabase** (projeto `tradutor-de-obras`): Postgres com tabelas `obras`, `capitulos`, `paginas`, `configuracoes`, `chaves_api` (RLS: cada usuário só vê o que é dele) + bucket privado `obras` para as imagens.
