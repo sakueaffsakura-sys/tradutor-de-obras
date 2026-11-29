@@ -122,10 +122,11 @@ async function processarFila() {
       if (r?.parado) { filaPausada = true; aviso(r.parado, "erro"); break; }
       avisarFila({ capId: item.capId, fim: true });
     }
-    if (!fila.length && !filaPausada) aviso("Fila concluída! ✔");
+    if (!fila.length && !filaPausada) aviso(`Fila concluída! ✔${ultimoResumo.texto ? ` ${ultimoResumo.texto}` : ""}`, ultimoResumo.erro ? "erro" : "");
   } finally { filaRodando = false; atualizarPilula(); }
 }
 
+let ultimoResumo = {}; // resumo do último capítulo feito pela fila (vai junto no "Fila concluída")
 const avisarFila = (detalhe) => window.dispatchEvent(new CustomEvent("tdo-fila", { detail: detalhe }));
 
 async function executarItemFila(item, tarefa) {
@@ -138,13 +139,20 @@ async function executarItemFila(item, tarefa) {
     tarefa.mostrar(msg);
     avisarFila({ capId: cap.id, f, t, e, msg });
   };
-  let r;
+  let r, lista;
   if (item.tipo === "revisar") {
-    const lista = paginas.filter((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (item.incluirRevisadas && p.status === "revisada"));
+    lista = paginas.filter((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (item.incluirRevisadas && p.status === "revisada"));
     r = await revisarLote(lista, obra, item.modelo, (f, t, e) => prog(f, t, e, "revisando"), { tarefa });
   } else {
-    const lista = paginas.filter((p) => (item.refazer ? !p.manual || item.incluirManuais : !PRONTAS.includes(p.status)));
-    r = lista.length ? await traduzirLote(lista, obra, item.modelo, (f, t, e) => prog(f, t, e, "traduzindo"), { revisar: item.revisar, refazer: item.refazer, tarefa }) : { feitas: 0, erros: 0 };
+    lista = paginas.filter((p) => (item.refazer ? !p.manual || item.incluirManuais : !PRONTAS.includes(p.status)));
+    r = lista.length ? await traduzirLote(lista, obra, item.modelo, (f, t, e) => prog(f, t, e, "traduzindo"), { revisar: item.revisar, refazer: item.refazer, corrigir: item.corrigir !== false, tarefa }) : { feitas: 0, erros: 0 };
+  }
+  // resumo do capítulo: quantas ficaram certas, quantas pedem uma olhada, quantas faltaram
+  if (lista.length && !r.parou) {
+    const st = checar(await sb.from("paginas").select("status").eq("capitulo_id", cap.id)).map((p) => p.status);
+    const certas = st.filter((x) => x === "salva" || x === "revisada").length, olhar = st.filter((x) => x === "atencao").length, faltam = st.length - certas - olhar;
+    ultimoResumo = { texto: `Cap. ${Number(cap.numero)}: ${certas} página(s) certa(s)${olhar ? `, ${olhar} com ⚠ para conferir` : ""}${faltam ? `, ${faltam} sem tradução` : ""}.`, erro: !!(olhar || faltam) };
+    aviso(ultimoResumo.texto, ultimoResumo.erro ? "erro" : "");
   }
   // terminou o capítulo inteiro: manda só o capítulo para a obra que já está no Better Mangá
   if (item.enviarBM && !r.parou && !r.parado && obra.bettermanga_serie) {
@@ -713,35 +721,30 @@ async function aprenderTermos(obra, termos) {
   obra.glossario = glossario;
 }
 
-async function traduzirESalvar(pagina, obra, modelo, aoPasso) {
+// Traduz uma página inteira, sozinha: IA -> caixas nas letras -> texto esquecido -> arte -> salva conferindo.
+// jaTraduzida: a página já tem a tradução da IA (status "traduzida", não salva): aproveita em vez de pedir de novo.
+async function traduzirESalvar(pagina, obra, modelo, aoPasso, { jaTraduzida = false } = {}) {
   const img = await carregarImagem(pagina.original_path);
   let r, baloes, ignorados = pagina.ignorados || [];
   try {
     // o que foi feito à mão fica; com ele na página, o resultado da IA só vai para o banco no fim (junto)
     const manuais = (pagina.baloes || []).filter((b) => b.manual);
-    r = await traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar: !manuais.length });
-    // ajusta as caixas às letras reais da imagem (a IA erra as posições)
-    baloes = juntarComManuais(manuais, refinarBaloes(img, (r.baloes || []).filter((b) => querTraduzir(b, obra))));
-    // texto que a IA esqueceu: o site acha sozinho e pede a tradução só daquele pedaço
+    r = jaTraduzida
+      ? { baloes: (pagina.baloes || []).filter((b) => !b.manual), modelo: pagina.modelo, termos: [] }
+      : await traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar: !manuais.length });
+    // ajusta as caixas às letras reais da imagem (a IA erra as posições) e tira repetidos
+    baloes = juntarComManuais(manuais, semRepetidos(refinarBaloes(img, (r.baloes || []).filter((b) => querTraduzir(b, obra)))));
+    // texto que a IA esqueceu (ou pôs fora do lugar): o site acha sozinho e pede a tradução só daquele pedaço
     const extra = await completarEsquecidos(pagina, obra, modelo, img, baloes, { ignorados, aoPasso });
-    baloes = inserirEmOrdem(baloes, extra.novos);
+    baloes = extra.lista;
     ignorados = [...ignorados, ...extra.ignorados].slice(-80);
-  } catch (e) { URL.revokeObjectURL(img.src); throw e; }
-  let falhas = [];
-  try {
-    falhas = await repintarArte({ ...pagina, baloes }, obra, modelo, baloes, img);
-  } catch (e) { falhas = [{ tipo: "repintura", descricao: e.message }]; }
-  let salvo = await salvarImagemTraduzida({ ...pagina, baloes, ignorados }, obra, { img, revisao: falhas.length ? { quando: new Date().toISOString(), corrigidos: [], pendentes: falhas } : undefined });
-  URL.revokeObjectURL(img.src);
-  // o que o site vê sozinho (texto que não coube, tradução igual ao original, termo do glossário...): marca ⚠
-  const locais = problemasLocais(salvo.relatorio, baloes, obra).filter((p) => p.tipo !== "arte");
-  if (locais.length) {
-    const revisao = { quando: new Date().toISOString(), corrigidos: [], pendentes: [...falhas, ...locais] };
-    checar(await sb.from("paginas").update({ status: "atencao", revisao }).eq("id", pagina.id));
-    Object.assign(pagina, { status: "atencao", revisao });
-  }
-  Object.assign(pagina, { ignorados });
-  return { ...r, baloes, relatorio: salvo.relatorio, falhas };
+    let falhas = [];
+    try { falhas = await repintarArte({ ...pagina, baloes }, obra, modelo, baloes, img, { aoPasso }); }
+    catch (e) { falhas = [{ tipo: "repintura", descricao: e.message }]; }
+    Object.assign(pagina, { ignorados });
+    const { salvo } = await salvarConferindo(pagina, obra, modelo, img, baloes, { falhas, aoPasso });
+    return { ...r, baloes, relatorio: salvo.relatorio, falhas };
+  } finally { URL.revokeObjectURL(img.src); }
 }
 
 // Redesenha com a IA de imagem a arte embaixo dos textos que não estão num balão liso.
@@ -901,9 +904,11 @@ function problemasLocais(relatorio, baloes, obra = null) {
     const b = baloes[r.indice];
     if (!b) return;
     for (const t of problemasDeTexto(b, obra)) lista.push({ balao: r.indice, tipo: "traducao", descricao: `Confira: ${t}.` });
+    if (b.sem_letras && !b.manual && !b.costura) lista.push({ balao: r.indice, tipo: "posicao", descricao: "Não achei o texto original embaixo desta tradução: confira se ela está no lugar certo." });
     if (r.vazio && b.original) lista.push({ balao: r.indice, tipo: "vazio", descricao: "Balão sem tradução." });
     if (r.restos) lista.push({ balao: r.indice, tipo: "sobrou_original", descricao: "Pode ter sobrado texto original perto deste balão." });
     if (!r.coube) lista.push({ balao: r.indice, tipo: "layout", descricao: `O texto não coube no balão (fonte no mínimo: ${r.tamanho}px). Encurte o texto ou aumente a caixa.` });
+    else if (r.pequeno) lista.push({ balao: r.indice, tipo: "layout", descricao: `A tradução ficou bem menor que o texto original (fonte ${r.tamanho}px): encurte o texto.` });
     if (r.arte && !r.repintado && !r.vazio && modoLimpeza(b) === "auto" && repintarLigado()) lista.push({ balao: r.indice, tipo: "arte", descricao: "Texto sobre o desenho apagado só pela limpeza automática (sem redesenho da IA). Confira." });
   });
   return lista;
@@ -930,11 +935,10 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
     }
     // texto que ficou sem tradução (balão esquecido): o detector acha, a IA traduz só aquele pedaço
     let ignorados = pagina.ignorados || [];
-    const extra = await completarEsquecidos(pagina, obra, modelo, img, baloes, { ignorados, limite: 5, aoPasso });
-    if (extra.novos.length) {
-      baloes = inserirEmOrdem(baloes, extra.novos);
-      corrigidos.push(...extra.novos.map((b) => ({ tipo: "faltando", descricao: `Texto que tinha ficado sem tradução foi traduzido: “${b.traducao}”.` })));
-    }
+    const extra = await completarEsquecidos(pagina, obra, modelo, img, semRepetidos(baloes), { ignorados, aoPasso });
+    baloes = extra.lista;
+    corrigidos.push(...extra.novos.map((b) => ({ tipo: "faltando", descricao: `Texto que tinha ficado sem tradução foi traduzido: “${b.traducao}”.` })));
+    if (extra.movidos) corrigidos.push({ tipo: "posicao", descricao: `${extra.movidos} tradução(ões) fora do lugar foram levadas para o texto certo.` });
     ignorados = [...ignorados, ...extra.ignorados].slice(-80);
     let falhas = [], salvo = null, r = null, aplicados = [];
     for (let rodada = 1; ; rodada++) {
@@ -1073,6 +1077,12 @@ function problemasDeTexto(b, obra) {
   if (!t) return lista;
   if (o && soLetras(o).length >= 3 && soLetras(o) === soLetras(t) && !/^(\p{Lu}[\p{Ll}]+\s*)+$/u.test(o)) lista.push("a tradução está igual ao original");
   if (OUTRA_ESCRITA.test(t) && !/corean|japon|chin/i.test(obra?.idioma_destino || "")) lista.push("sobrou letra do idioma original na tradução");
+  // tradução bem mais curta (pedaço esquecido) ou bem mais longa que o original (só dá para medir em texto latino)
+  if (o.length >= 25 && !OUTRA_ESCRITA.test(o)) {
+    const proporcao = t.length / o.length;
+    if (proporcao < 0.35) lista.push("a tradução parece incompleta (bem mais curta que o original)");
+    else if (proporcao > 2.6) lista.push("a tradução ficou bem mais longa que o original");
+  }
   // nome/termo do glossário que aparece no original mas não na tradução
   const lo = soLetras(o), lt = soLetras(t);
   if (lo) for (const [go, gt, nome] of paresGlossario(obra?.glossario)) {
@@ -1124,32 +1134,110 @@ async function traduzirRecorte(pagina, modelo, img, caixa, baloes, extra = {}) {
   return await chamarIA("traduzir_balao", { pagina_id: pagina.id, modelo, imagem: rec.url, contexto: contextoDaPagina(baloes), ...extra });
 }
 
+// Quanto dois textos se parecem (0 a 1), pelas duplas de letras.
+function parecido(a, b) {
+  const x = soLetras(a), y = soLetras(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  if (x.length < 2 || y.length < 2) return 0;
+  const duplas = (t) => { const m = new Map(); for (let i = 0; i < t.length - 1; i++) { const k = t.slice(i, i + 2); m.set(k, (m.get(k) || 0) + 1); } return m; };
+  const A = duplas(x), B = duplas(y);
+  let comum = 0;
+  for (const [k, v] of A) comum += Math.min(v, B.get(k) || 0);
+  return (2 * comum) / (x.length + y.length - 2);
+}
+// A IA às vezes devolve o mesmo balão duas vezes: fica o primeiro.
+function semRepetidos(baloes) {
+  const fica = [];
+  for (const b of baloes) if (!fica.some((f) => sobreposicao(f, b) > 0.6 && parecido(f.original, b.original) > 0.6)) fica.push(b);
+  return fica;
+}
+
 // Depois da IA: o detector local procura letras que nenhum balão cobre (balão esquecido) e a IA traduz
-// só aquele recorte. O que a IA disser que não precisa de tradução vai para "ignorados" (não volta a ser
-// procurado). Devolve { novos (já ajustados às letras), ignorados }.
-async function completarEsquecidos(pagina, obra, modelo, img, baloes, { ignorados = [], bordas = false, limite = 6, aoPasso } = {}) {
+// só aquele recorte. Se a IA tinha posto a tradução desse texto num lugar sem letras, ela é levada para
+// o texto certo (em vez de repetir). O que a IA disser que não precisa de tradução vai para "ignorados"
+// (não volta a ser procurado). Devolve { lista (balões já com os novos), novos, movidos, ignorados }.
+async function completarEsquecidos(pagina, obra, modelo, img, baloes, { ignorados = [], bordas = true, limite = 12, aoPasso } = {}) {
+  const lista = baloes.map((b) => ({ ...b }));
   let achados = [];
   try {
     const { ctx, W, H } = contextoDe(img);
-    achados = textosSemTraducao(ctx, W, H, baloes, ignorados, { bordas }).slice(0, limite);
-  } catch { return { novos: [], ignorados: [] }; }
-  const novos = [], ign = [];
+    achados = textosSemTraducao(ctx, W, H, lista, ignorados, { bordas }).slice(0, limite);
+  } catch { return { lista, novos: [], movidos: 0, ignorados: [] }; }
+  const novos = [], ign = [], movidos = [];
   for (let k = 0; k < achados.length; k++) {
     const bl = achados[k];
     aoPasso?.(`conferindo texto sem tradução ${k + 1}/${achados.length}`);
     let r;
-    try { r = await traduzirRecorte(pagina, modelo, img, bl.px, baloes.concat(novos)); }
+    try { r = await traduzirRecorte(pagina, modelo, img, bl.px, lista.concat(novos)); }
     catch (e) { if (ERRO_FATAL.test(e.message || "")) throw e; continue; }
     const marca = { ...bl.pct };
     if (r.ignorar || !String(r.traducao || "").trim()) { ign.push({ ...marca, motivo: String(r.motivo || "").slice(0, 120), original: String(r.original || "").slice(0, 200) }); continue; }
+    // tradução que a IA pôs num lugar sem letras e que é deste texto: vai para cá
+    const perdido = lista.find((b) => b.sem_letras && !b.manual && !b.costura && !movidos.includes(b) && parecido(b.original, r.original) >= 0.55);
+    if (perdido) {
+      Object.assign(perdido, { ...marca, tx: marca.x, ty: marca.y, tw: marca.w, th: marca.h });
+      for (const c of ["sem_letras", "livre", "giro_ajustado", "repintura"]) delete perdido[c];
+      if (r.rotacao) perdido.rotacao = r.rotacao; else delete perdido.rotacao;
+      movidos.push(perdido);
+      continue;
+    }
     const nb = { ...marca, tx: marca.x, ty: marca.y, tw: marca.w, th: marca.h, tipo: r.tipo || "fala", original: r.original || "", traducao: r.traducao, achado: true };
     if (r.rotacao) nb.rotacao = r.rotacao;
     if (!querTraduzir(nb, obra)) { ign.push({ ...marca, motivo: "tipo que a obra não traduz", original: nb.original }); continue; }
     novos.push(nb);
   }
-  // ajusta os novos às letras e ao balão (levando em conta os balões que já existem)
-  const ajustados = novos.length ? refinarBaloes(img, [...baloes, ...novos]).slice(baloes.length) : [];
-  return { novos: ajustados, ignorados: ign };
+  if (!novos.length && !movidos.length) return { lista, novos: [], movidos: 0, ignorados: ign };
+  // ajusta às letras e ao balão os novos e os que mudaram de lugar (levando em conta os outros balões)
+  const todos = refinarBaloes(img, [...lista, ...novos]);
+  lista.forEach((b, i) => { if (movidos.includes(b)) lista[i] = todos[i]; });
+  const ajustados = todos.slice(lista.length);
+  return { lista: inserirEmOrdem(lista, ajustados), novos: ajustados, movidos: movidos.length, ignorados: ign };
+}
+
+// Quantas letras pedir na versão mais curta (excesso = quanto o texto passou do espaço).
+const maxCaracteres = (texto, excesso) => Math.max(4, Math.floor((String(texto).length / Math.max(1.1, Number(excesso) || 1.3)) * 0.95));
+// Tamanho para a tradução caber: se não coube, pelo excesso; se coube mas ficou bem menor que o original,
+// pelo tamanho da letra (a área de cada letra cresce com o quadrado do tamanho).
+function maxParaCaber(b, r) {
+  const len = String(b.traducao || "").length;
+  if (r && !r.coube) return maxCaracteres(b.traducao, r.excesso);
+  if (r?.pequeno && r.proporcao) return Math.max(4, Math.ceil(String(b.original || "").length * 1.2), Math.floor(len * (r.proporcao / 0.75) ** 2));
+  return Math.max(4, Math.floor(len * 0.8));
+}
+const precisaEncurtar = (r) => !!r && (!r.coube || !!r.pequeno);
+
+// Salva a página e confere sozinho: texto que não coube vai para a IA encurtar (só texto, rápido) e a
+// página é desenhada de novo; o que continuar com problema deixa a página com ⚠ (e a lista do que conferir).
+async function salvarConferindo(pagina, obra, modelo, img, baloes, { vizinhas = null, falhas = [], aoPasso } = {}) {
+  const revisaoDe = (pend) => (pend.length ? { quando: new Date().toISOString(), corrigidos: [], pendentes: pend } : null);
+  let salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img, vizinhas, revisao: revisaoDe(falhas) || undefined });
+  // (balão cortado entre páginas fica de fora: as duas páginas têm que ter o mesmo texto; a revisão cuida)
+  const naoCoube = salvo.relatorio.filter((x) => precisaEncurtar(x) && baloes[x.indice] && !baloes[x.indice].manual && !baloes[x.indice].costura && String(baloes[x.indice].traducao || "").trim()
+    && maxParaCaber(baloes[x.indice], x) < String(baloes[x.indice].traducao).length);
+  if (naoCoube.length) {
+    aoPasso?.("encurtando texto que não coube");
+    try {
+      const r = await chamarIA("encurtar", {
+        pagina_id: pagina.id, modelo,
+        textos: naoCoube.map((x) => { const b = baloes[x.indice]; return { original: b.original || "", traducao: b.traducao, max: maxParaCaber(b, x) }; }),
+      });
+      let mudou = false;
+      naoCoube.forEach((x, k) => {
+        const b = baloes[x.indice], novo = String(r.textos?.[k] || "").trim();
+        if (novo && novo.length < String(b.traducao).length) { b.traducao = novo; b.encurtado = true; mudou = true; }
+      });
+      if (mudou) salvo = await salvarImagemTraduzida({ ...pagina, baloes }, obra, { img, vizinhas, revisao: revisaoDe(falhas) || undefined });
+    } catch (e) { if (ERRO_FATAL.test(e.message || "")) throw e; }
+  }
+  const locais = problemasLocais(salvo.relatorio, baloes, obra).filter((p) => p.tipo !== "arte");
+  if (locais.length) {
+    const revisao = revisaoDe([...falhas, ...locais]);
+    checar(await sb.from("paginas").update({ status: "atencao", revisao }).eq("id", pagina.id));
+    Object.assign(pagina, { status: "atencao", revisao });
+  } else Object.assign(pagina, { status: "salva" });
+  Object.assign(pagina, { baloes, traduzida_path: salvo.path });
+  return { salvo, locais };
 }
 
 async function telaCapitulo(id) {
@@ -1176,6 +1264,9 @@ async function telaCapitulo(id) {
   desenhar();
 
   const revisarDepois = h("input", { type: "checkbox" });
+  // correção automática: a IA revisa sozinha só as páginas em que o site viu problema (⚠)
+  const corrigir = h("input", { type: "checkbox", checked: true });
+  revisarDepois.onchange = () => (corrigir.closest("label").hidden = revisarDepois.checked);
   const btnRevisar = h("button", { class: "btn" }, "🔍 Revisar tudo");
   const atualizarProgresso = (frac, texto) => { progresso.hidden = false; $("i", progresso).style.width = `${frac * 100}%`; $("small", progresso).textContent = texto; };
   const recarregar = async () => { paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", id).order("ordem")); desenhar(); };
@@ -1186,7 +1277,7 @@ async function telaCapitulo(id) {
   btnTudo.onclick = () => {
     const pendentes = paginas.filter((p) => (refazer.checked ? !p.manual || incluirManuais.checked : !PRONTAS.includes(p.status)));
     if (!pendentes.length && !(enviarBM.checked && obra.bettermanga_serie)) return aviso(refazer.checked ? "Todas as páginas foram feitas à mão (✍️). Marque “refazer também as feitas à mão” para traduzir de novo." : "Todas as páginas já estão traduzidas. Marque “refazer” para traduzir de novo.");
-    adicionarFila({ tipo: "traduzir", capId: id, obraId: obra.id, titulo: tituloFila, modelo: modelo.value, revisar: revisarDepois.checked, refazer: refazer.checked, incluirManuais: incluirManuais.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie });
+    adicionarFila({ tipo: "traduzir", capId: id, obraId: obra.id, titulo: tituloFila, modelo: modelo.value, revisar: revisarDepois.checked, corrigir: corrigir.checked, refazer: refazer.checked, incluirManuais: incluirManuais.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie });
     mostrarNaFila();
   };
   btnRevisar.onclick = () => {
@@ -1255,7 +1346,8 @@ async function telaCapitulo(id) {
       h("label", { class: "inline" }, "Modelo", modelo),
       h("label", { class: "inline check" }, refazer, "refazer as já traduzidas"),
       linhaManuais,
-      h("label", { class: "inline check" }, revisarDepois, "revisar depois de traduzir"),
+      h("label", { class: "inline check" }, revisarDepois, "revisar todas depois de traduzir"),
+      h("label", { class: "inline check", title: "Depois de traduzir, a IA revisa e corrige sozinha só as páginas em que o site achou algum problema" }, corrigir, "corrigir sozinho as páginas com ⚠"),
       obra.bettermanga_serie ? h("label", { class: "inline check", title: "A obra já está no Better Mangá: vai só este capítulo" }, enviarBM, "enviar ao Better Mangá quando terminar") : null,
       opcaoRepintar(),
       btnTudo,
@@ -1385,6 +1477,7 @@ async function telaPagina(id) {
     if (!b) return l;
     if (r?.restos) l.push("pode ter sobrado texto original");
     if (r && !r.coube) l.push(`o texto não coube (fonte ${r.tamanho}px)`);
+    else if (r?.pequeno) l.push(`ficou bem menor que o original (fonte ${r.tamanho}px)`);
     if (!String(b.traducao || "").trim() && (String(b.original || "").trim() || b.manual)) l.push("sem tradução");
     l.push(...problemasDeTexto(b, obra));
     return l;
@@ -1397,8 +1490,28 @@ async function telaPagina(id) {
     });
     lista.querySelectorAll(".item").forEach((d, i) => {
       const a = d.querySelector(".aviso-item");
-      if (a) a.textContent = motivos(i).map((t) => `⚠ ${t}`).join(" · ");
+      if (!a) return;
+      a.replaceChildren(motivos(i).map((t) => `⚠ ${t}`).join(" · "));
+      // não coube: a IA faz uma versão mais curta, do tamanho que cabe
+      const r = relatorio[i];
+      if (precisaEncurtar(r) && String(baloes[i]?.traducao || "").trim()) {
+        const bt = h("button", { class: "link", type: "button" }, "✂ encurtar com IA");
+        bt.onclick = (ev) => { ev.stopPropagation(); encurtarBalao(i, bt); };
+        a.append(" ", bt);
+      }
     });
+  }
+  async function encurtarBalao(i, btn) {
+    const b = baloes[i], r = relatorio[i];
+    if (!b) return;
+    const fim = botaoCarregando(btn, "encurtando…");
+    try {
+      const res = await chamarIA("encurtar", { pagina_id: pagina.id, modelo: modelo.value, textos: [{ original: b.original || "", traducao: b.traducao, max: maxParaCaber(b, r) }] });
+      const novo = String(res.textos?.[0] || "").trim();
+      if (!novo || novo.length >= String(b.traducao).length) aviso("A IA não conseguiu deixar mais curto. Tente diminuir o tamanho ou aumentar a caixa.", "erro");
+      else { b.traducao = novo; b.manual = true; marcar(); desenharLista(); agendar(0); aviso(`Nova versão: “${novo}”`); }
+    } catch (e) { aviso(e.message, "erro"); }
+    fim();
   }
 
   // ----- textos da página que nenhum balão cobre (caixas laranja) -----
@@ -1418,8 +1531,8 @@ async function telaPagina(id) {
     if (!marcas.length) return;
     const fim = botaoCarregando(btnIAMarcas, "Traduzindo…");
     try {
-      const extra = await completarEsquecidos(pagina, obra, modelo.value, imgOriginal, baloes, { ignorados, bordas: true, limite: 10, aoPasso: (t) => (btnIAMarcas.textContent = t + "…") });
-      baloes = inserirEmOrdem(baloes, extra.novos);
+      const extra = await completarEsquecidos(pagina, obra, modelo.value, imgOriginal, baloes, { ignorados, limite: 15, aoPasso: (t) => (btnIAMarcas.textContent = t + "…") });
+      baloes = extra.lista;
       ignorados = [...ignorados, ...extra.ignorados].slice(-80);
       abertos.clear();
       marcar(); desenharCamada(); desenharLista(); agendar(0);
@@ -1878,16 +1991,16 @@ async function telaPagina(id) {
       const passo = (t) => (btnIA.textContent = `✨ ${t}…`);
       // com balões feitos à mão, a tradução nova só vai para o banco quando você salvar (nada se perde)
       const r = await traduzirComIA(pagina, obra, modelo.value, imgOriginal, passo, { gravar: !manuais.length });
-      let novos = juntarComManuais(manuais, refinarBaloes(imgOriginal, (r.baloes || []).filter((b) => querTraduzir(b, obra))));
-      // texto que a IA esqueceu: o site acha e pede a tradução só daquele pedaço
+      const novos = juntarComManuais(manuais, semRepetidos(refinarBaloes(imgOriginal, (r.baloes || []).filter((b) => querTraduzir(b, obra)))));
+      // texto que a IA esqueceu (ou pôs fora do lugar): o site acha e pede a tradução só daquele pedaço
       const extra = await completarEsquecidos(pagina, obra, modelo.value, imgOriginal, novos, { ignorados, aoPasso: passo });
-      novos = inserirEmOrdem(novos, extra.novos);
-      baloes = novos;
+      baloes = extra.lista;
       ignorados = [...ignorados, ...extra.ignorados].slice(-80);
       abertos.clear(); selecionado = null;
       pagina.status = "traduzida";
       marcar(); desenharCamada(); desenharLista(); await redesenhar();
-      aviso(`${baloes.length} texto(s) traduzido(s) com ${r.modelo}${extra.novos.length ? ` (${extra.novos.length} que a IA tinha esquecido foram achados)` : ""}. Confira e salve.`);
+      const achou = [extra.novos.length ? `${extra.novos.length} que a IA tinha esquecido` : "", extra.movidos ? `${extra.movidos} que estava(m) fora do lugar` : ""].filter(Boolean).join(" e ");
+      aviso(`${baloes.length} texto(s) traduzido(s) com ${r.modelo}${achou ? ` (o site achou ${achou})` : ""}. Confira e salve.`);
     } catch (e) { aviso(e.message, "erro"); }
     fim();
   };
@@ -2043,61 +2156,82 @@ async function traduzirGrupo(pags, obra, modelo, aoPasso) {
     for (const p of pags) imgs.push(await carregarImagem(p.original_path));
     const tira = empilhar(imgs);
     const r = await traduzirComIA(pags[0], obra, modelo, tira.canvas, aoPasso, { gravar: false, sempreTrechos: true });
-    let todos = refinarBaloes(tira.canvas, (r.baloes || []).filter((b) => querTraduzir(b, obra)));
-    // texto esquecido pela IA, procurado na tira inteira (balão cortado aparece inteiro aqui)
+    let todos = semRepetidos(refinarBaloes(tira.canvas, (r.baloes || []).filter((b) => querTraduzir(b, obra))));
+    // texto esquecido pela IA (ou fora do lugar), procurado na tira inteira (balão cortado aparece inteiro aqui)
     const extra = await completarEsquecidos(pags[0], obra, modelo, tira.canvas, todos, { aoPasso });
-    todos = inserirEmOrdem(todos, extra.novos);
+    todos = extra.lista;
     const porPagina = dividirBaloes(todos, tira);
     for (let k = 0; k < pags.length; k++) {
       const p = pags[k];
       // o que foi feito à mão nesta página fica
       const baloes = juntarComManuais((p.baloes || []).filter((b) => b.manual), porPagina[k]);
       let falhas = [];
-      try { falhas = await repintarArte({ ...p, baloes }, obra, modelo, baloes, imgs[k]); }
+      try { falhas = await repintarArte({ ...p, baloes }, obra, modelo, baloes, imgs[k], { aoPasso }); }
       catch (e) { falhas = [{ tipo: "repintura", descricao: e.message }]; }
-      const salvo = await salvarImagemTraduzida({ ...p, baloes }, obra, {
-        img: imgs[k], vizinhas: { cima: imgs[k - 1] || null, baixo: imgs[k + 1] || null },
-        revisao: falhas.length ? { quando: new Date().toISOString(), corrigidos: [], pendentes: falhas } : undefined,
-      });
-      Object.assign(p, { baloes, status: "salva", traduzida_path: salvo.path, modelo: r.modelo });
+      p.modelo = r.modelo;
+      await salvarConferindo(p, obra, modelo, imgs[k], baloes, { falhas, aoPasso, vizinhas: { cima: imgs[k - 1] || null, baixo: imgs[k + 1] || null } });
     }
     return r;
   } finally { imgs.forEach((im) => URL.revokeObjectURL(im.src)); }
 }
 
-async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = false, refazer = false, tarefa = null } = {}) {
+// Erros que não valem repetir na hora (a conta ou o limite acabou): param o lote.
+// Os outros (resposta fora do formato, rede, servidor ocupado) repetem sozinhos.
+const ERRO_DE_LIMITE = /OpenAI \(429\)|rate limit|too many requests/i;
+async function traduzirLote(paginas, obra, modelo, aoProgresso, { revisar = false, refazer = false, corrigir = true, tarefa = null } = {}) {
   const unidades = await unidadesDeTrabalho(paginas, (t) => tarefa?.mostrar(t));
   const total = unidades.reduce((n, u) => n + u.length, 0);
   const juntas = unidades.filter((u) => u.length > 1).length;
   if (juntas) aviso(`${juntas} balão(ões) cortado(s) entre páginas: essas páginas vão juntas para a IA.`);
   let feitas = 0, erros = 0, parado = null;
+  const falharam = [];
+  // revisão completa (opção) ou só nas páginas em que o site viu problema (correção automática)
+  const revisarSePreciso = async (p, passo) => {
+    if (!revisar && !(corrigir && p.status === "atencao")) return;
+    await revisarPagina(p, obra, modelo, (t) => passo(`revisando: ${t}`));
+  };
+  const fazer = async (u) => {
+    if (u.length > 1) {
+      const passo = (t) => tarefa?.mostrar(`páginas ${u[0].ordem}–${u[u.length - 1].ordem} juntas: ${t}`);
+      await traduzirGrupo(u, obra, modelo, passo);
+      for (const p of u) await revisarSePreciso(p, passo);
+    } else {
+      const p = u[0], passo = (t) => tarefa?.mostrar(`página ${p.ordem}: ${t}`);
+      const jaTraduzida = !refazer && p.status === "traduzida" && !!p.baloes?.length;
+      Object.assign(p, { baloes: (await traduzirESalvar(p, obra, modelo, passo, { jaTraduzida })).baloes });
+      await revisarSePreciso(p, passo);
+    }
+  };
+  const tentar = async (u, vezes) => {
+    for (let tentativa = 0; tentativa < vezes; tentativa++) {
+      try { await fazer(u); return true; }
+      catch (e) {
+        const msg = e.message || "";
+        if (ERRO_FATAL.test(msg)) { parado = msg; return false; }
+        if (tentativa < vezes - 1) { await espera((ERRO_DE_LIMITE.test(msg) ? 20000 : 5000) * (tentativa + 1)); continue; }
+        console.warn("página não traduzida:", msg);
+      }
+    }
+    return false;
+  };
   const trabalhador = async () => {
     while (unidades.length && !parado && !tarefa?.parar) {
       const u = unidades.shift();
-      for (let tentativa = 0; tentativa < 3; tentativa++) {
-        try {
-          if (u.length > 1) {
-            await traduzirGrupo(u, obra, modelo, (t) => tarefa?.mostrar(`páginas ${u[0].ordem}–${u[u.length - 1].ordem} juntas: ${t}`));
-            if (revisar) for (const p of u) await revisarPagina(p, obra, modelo);
-          } else {
-            const p = u[0];
-            if (!refazer && p.status === "traduzida" && p.baloes?.length) await salvarImagemTraduzida(p, obra);
-            else Object.assign(p, { baloes: (await traduzirESalvar(p, obra, modelo, (t) => tarefa?.mostrar(`página ${p.ordem}: ${t}`))).baloes });
-            if (revisar) await revisarPagina(p, obra, modelo);
-          }
-          break;
-        } catch (e) {
-          const msg = e.message || "";
-          if (ERRO_FATAL.test(msg)) { parado = msg; erros += u.length; break; }
-          if (/OpenAI \(429\)|OpenAI \(5\d\d\)/.test(msg) && tentativa < 2) { await espera(15000 * (tentativa + 1)); continue; }
-          erros += u.length; break;
-        }
-      }
+      if (!(await tentar(u, 3))) { erros += u.length; if (!parado) falharam.push(u); }
       feitas += u.length;
       aoProgresso?.(feitas, total, erros);
     }
   };
   await Promise.all([trabalhador(), trabalhador()]);
+  // no fim, com calma, mais uma chance para as que falharam (servidor ocupado, resposta ruim da IA)
+  if (falharam.length && !parado && !tarefa?.parar) {
+    tarefa?.mostrar(`tentando de novo ${falharam.reduce((n, u) => n + u.length, 0)} página(s) que falharam…`);
+    await espera(15000);
+    for (const u of falharam) {
+      if (parado || tarefa?.parar) break;
+      if (await tentar(u, 2)) { erros -= u.length; aoProgresso?.(feitas, total, erros); }
+    }
+  }
   return { feitas, erros, parado, parou: !!tarefa?.parar };
 }
 
@@ -2115,7 +2249,7 @@ async function revisarLote(paginas, obra, modelo, aoProgresso, { tarefa = null }
         } catch (e) {
           const msg = e.message || "";
           if (ERRO_FATAL.test(msg)) { parado = msg; erros++; break; }
-          if (/OpenAI \(429\)|OpenAI \(5\d\d\)/.test(msg) && tentativa < 2) { await espera(15000 * (tentativa + 1)); continue; }
+          if (tentativa < 2) { await espera((ERRO_DE_LIMITE.test(msg) ? 20000 : 5000) * (tentativa + 1)); continue; }
           erros++; break;
         }
       }
@@ -2137,6 +2271,7 @@ function barraProgresso() {
 function painelTraduzirObra(obra, modo = "traduzir") {
   const modelo = seletorModelo(config.modelo);
   const extra = h("input", { type: "checkbox" });
+  const corrigir = h("input", { type: "checkbox", checked: true });
   const enviarBM = h("input", { type: "checkbox", checked: !!obra.bettermanga_serie });
   const btn = h("button", { class: "btn primario" }, "Colocar na fila");
   btn.onclick = async () => {
@@ -2149,7 +2284,7 @@ function painelTraduzirObra(obra, modo = "traduzir") {
       if (!escolhidos.length) { aviso(modo === "traduzir" ? "Nada pendente para traduzir." : "Nada para revisar."); fim(); return; }
       for (const c of escolhidos) {
         adicionarFila(modo === "traduzir"
-          ? { tipo: "traduzir", capId: c.id, obraId: obra.id, titulo: `${obra.titulo} — Cap. ${Number(c.numero)}`, modelo: modelo.value, revisar: extra.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie }
+          ? { tipo: "traduzir", capId: c.id, obraId: obra.id, titulo: `${obra.titulo} — Cap. ${Number(c.numero)}`, modelo: modelo.value, revisar: extra.checked, corrigir: corrigir.checked, enviarBM: enviarBM.checked && !!obra.bettermanga_serie }
           : { tipo: "revisar", capId: c.id, obraId: obra.id, titulo: `${obra.titulo} — Cap. ${Number(c.numero)}`, modelo: modelo.value, incluirRevisadas: extra.checked });
       }
       aviso(`${escolhidos.length} capítulo(s) na fila, em ordem. Acompanhe pela barra embaixo (☰ mostra a fila).`);
@@ -2163,6 +2298,7 @@ function painelTraduzirObra(obra, modo = "traduzir") {
       : "Cada capítulo entra na fila. A IA compara cada página original com a traduzida, corrige o que achar e marca com ⚠ o que precisar da sua olhada."),
     h("label", {}, "Modelo", modelo),
     h("label", { class: "check" }, extra, modo === "traduzir" ? "revisar cada página depois de traduzir (mais lento, gasta o dobro)" : "revisar de novo as já revisadas"),
+    modo === "traduzir" ? h("label", { class: "check" }, corrigir, "corrigir sozinho as páginas com ⚠ (a IA revisa só as que tiverem problema)") : null,
     modo === "traduzir" && obra.bettermanga_serie ? h("label", { class: "check" }, enviarBM, "enviar cada capítulo ao Better Mangá quando terminar (a obra já está lá: vai só o capítulo)") : null,
     btn);
 }

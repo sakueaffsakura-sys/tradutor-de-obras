@@ -10,6 +10,7 @@
 //   listar_modelos                           -> { modelos, recomendados }
 //   traduzir         { pagina_id, modelo?, idioma_destino?, so_ler? }
 //   traduzir_balao   { pagina_id, imagem, modelo?, contexto?, manual?, dica? } -> { ignorar, motivo, original, traducao, tipo, texto, rotacao }
+//   encurtar         { pagina_id, textos:[{original, traducao, max}] } -> { textos }  (tradução que não coube, mais curta)
 //   repintar         { imagem, mascara, modelo? } -> { imagem }  (IA de imagem redesenha a arte na área da máscara)
 //   publicar_capitulo { capitulo_id, usar_original? } -> { paginas:[links], json:{im1,im2,…} } (links públicos fixos)
 //   bettermanga_ligar { codigo } / bettermanga_status / bettermanga_desligar
@@ -991,6 +992,36 @@ Deno.serve(async (req) => {
       const vale = manual ? !!b.traducao.trim() && semSinais(b.traducao) !== semSinais(b.original) : precisaTraduzir(b, escopo);
       if (!vale) return json({ ignorar: true, motivo: !b.traducao.trim() ? "sem tradução" : b.tipo === "sfx" || b.tipo === "placa" ? `${b.tipo === "sfx" ? "efeito sonoro" : "placa"} (a obra não traduz esse tipo)` : "fica igual traduzido", original: b.original, modelo });
       return json({ ignorar: false, tipo: b.tipo, original: b.original, traducao: b.traducao, texto: caixaTxt ? [b.tx, b.ty, b.tw, b.th] : null, rotacao: b.rotacao || 0, modelo });
+    }
+
+    if (acao === "encurtar") {
+      // só texto (sem imagem): versões mais curtas das traduções que não couberam no balão
+      const provedor = await provedorDo(user.id);
+      if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexão IA." }, 400);
+      const textos = (Array.isArray(corpo.textos) ? corpo.textos : []).slice(0, 20).map((t: any) => ({
+        original: String(t?.original || "").slice(0, 600),
+        traducao: String(t?.traducao || "").slice(0, 600),
+        max: Math.max(4, Math.min(400, Math.round(Number(t?.max) || 0))),
+      })).filter((t: any) => t.traducao.trim());
+      if (!textos.length) return json({ textos: [] });
+      const { data: pagina } = await admin.from("paginas")
+        .select("id, user_id, capitulos(obras(titulo, idioma_destino, glossario))").eq("id", corpo.pagina_id).maybeSingle();
+      if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
+      const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
+      const obra: any = (pagina.capitulos as any)?.obras;
+      const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
+      const destino = String(obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)");
+      const sistema = `Você é o editor de uma scanlation em ${destino} (obra: "${obra?.titulo || ""}").
+As traduções abaixo NÃO couberam no balão. Reescreva cada uma MAIS CURTA, com no máximo o número de caracteres indicado (contando espaços), mantendo o sentido, o tom, a personalidade de quem fala e os nomes.
+Pode: trocar palavras por sinônimos menores, tirar repetições e palavras que não fazem falta, juntar frases. Não pode: inventar conteúdo, mudar o que a pessoa quis dizer, trocar nomes do glossário, cortar a frase no meio.
+${obra?.glossario ? `\nGlossário obrigatório:\n${obra.glossario}\n` : ""}
+Responda APENAS com JSON: {"textos":["versão curta 0","versão curta 1"]} — uma por item, na mesma ordem.`;
+      const pedido = textos.map((t: any, i: number) => `${i}. (máx. ${t.max} caracteres) original: ${JSON.stringify(t.original)} | tradução atual (${t.traducao.length} caracteres): ${JSON.stringify(t.traducao)}`).join("\n");
+      const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, pedido, [], corpo.esforco);
+      const r = lerJson(conteudo);
+      const novos = (Array.isArray(r.textos) ? r.textos : []).map((x: any) => String(x || "").trim());
+      // só aceita o que ficou mais curto (senão fica a tradução de antes)
+      return json({ textos: textos.map((t: any, i: number) => (novos[i] && novos[i].length < t.traducao.length ? novos[i] : t.traducao)), modelo });
     }
 
     if (acao === "revisar") {

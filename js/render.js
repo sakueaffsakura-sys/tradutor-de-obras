@@ -2,6 +2,7 @@
 import { FONTES, familiaCss, fonteDoBalao, carregarFontesUsadas } from "./fontes.js";
 import { limparTexto, analisarTexto, preencherMascara } from "./limpeza.js";
 import { analisarBalao, limparBalao, encaixarNaForma } from "./balao.js";
+import { balaoNoToque } from "./detector.js";
 import { aplicarFonte, desenharLinhas, estilo, estimarRotacao, caixaEndireitada } from "./texto.js";
 
 export const TIPOS_BALAO = ["fala", "grito", "pensamento", "narracao", "placa", "sfx"];
@@ -51,12 +52,16 @@ export function ajustarTexto(ctx, texto, w, h, nomeFonte, escala = 1, minimo = 8
     }
     if (coube) break;
   }
+  let excesso = 1;
   if (!coube) {
     tam = minimo;
     aplicarFonte(ctx, nomeFonte, tam, b);
     linhas = quebrarLinhas(ctx, texto, w);
+    // quanto o texto passou do espaço no menor tamanho (1.4 = precisa de 40% a mais)
+    const alto = ((linhas.length - 1) * ent + 1.12) * tam, largo = Math.max(...linhas.map((l) => ctx.measureText(l).width));
+    excesso = Math.max(alto / Math.max(1, h), largo / Math.max(1, w), 1.05);
   }
-  return { tam, linhas, coube };
+  return { tam, linhas, coube, excesso };
 }
 
 function retanguloArredondado(ctx, x, y, w, h, r) {
@@ -236,12 +241,19 @@ export async function renderizar(img, baloes, opcoes = {}) {
       }
       const aj = ajustarTexto(ctx, texto, w * margem, h * margem, nome, b.escala || 1, minimo, b);
       tam = aj.tam; coube = aj.coube;
+      if (!coube) item.excesso = Math.round(aj.excesso * 100) / 100;
       const al = aj.tam * est.entrelinha;
       const inicio = y + h / 2 - ((aj.linhas.length - 1) * al) / 2;
       const l0 = x + (w * (1 - margem)) / 2, r0 = l0 + w * margem;
       linhas = aj.linhas.map((t, k) => ({ texto: t, x: x + w / 2, y: inicio + k * al, l: l0, r: r0 }));
     }
     item.coube = coube; item.tamanho = Math.round(tam);
+    // bem menor que o texto original (a tradução saiu longa demais para o balão): vale conferir/encurtar
+    if (b.al && !b.livre && texto.trim().length > 6) {
+      const original = ((b.al / 100) * W) / 0.72; // tamanho de fonte aproximado das letras originais
+      item.proporcao = Math.round((tam / original) * 100) / 100;
+      if (tam < original * 0.55) item.pequeno = true;
+    }
     aplicarFonte(ctx, nome, tam, b);
     // cor automática: texto claro em fundo escuro
     const fundo = info?.fundo || [255, 255, 255];
@@ -321,6 +333,7 @@ function ajustarGiro(ctx, W, H, b) {
 function refinarUm(ctx, W, H, b0, outros = []) {
   {
     const b = { ...b0 };
+    delete b.sem_letras;
     if (modoLimpeza(b) === "nenhuma") return b;
     const pct = (v, T) => Math.round((v / T) * 10000) / 100;
     // balão liso detectado: caixa do texto = letras de verdade; área = interior do balão
@@ -329,16 +342,29 @@ function refinarUm(ctx, W, H, b0, outros = []) {
     if (geo?.liso && geo.caixaTexto) {
       const t = geo.caixaTexto;
       b.tx = pct(t.x, W); b.ty = pct(t.y, H); b.tw = pct(t.w, W); b.th = pct(t.h, H);
+      // altura das letras originais (em % da LARGURA: vale igual na página montada com a vizinha)
+      if (geo.alturaLetra) b.al = pct(geo.alturaLetra, W);
       if (geo.fechado) {
         const ci = geo.caixaInterior;
         b.x = pct(ci.x, W); b.y = pct(ci.y, H); b.w = pct(ci.w, W); b.h = pct(ci.h, H);
+      } else {
+        // texto pequeno num balão grande (a janela da análise não pegou o balão todo): procura o balão
+        // inteiro a partir do meio das letras; a tradução usa o espaço todo de dentro dele
+        let r = null;
+        try { r = balaoNoToque(ctx, W, H, t.x + t.w / 2, t.y + t.h / 2); } catch { r = null; }
+        const a = r?.area;
+        if (r?.fechado && a.x <= t.x + 1 && a.y <= t.y + 1 && a.x + a.w >= t.x + t.w - 1 && a.y + a.h >= t.y + t.h - 1 && a.w * a.h < W * H * 0.45) {
+          b.x = pct(a.x, W); b.y = pct(a.y, H); b.w = pct(a.w, W); b.h = pct(a.h, H);
+        }
       }
       b.fundo_detectado = "liso";
       return b;
     }
     b.fundo_detectado = "arte";
     const a = analisarTexto(ctx, W, H, caixaTexto(b, W, H));
-    if (!a?.uniao) return b;
+    // nenhuma letra embaixo da caixa: a IA pode ter posto a tradução no lugar errado (o detector procura o texto)
+    if (!a?.uniao) { b.sem_letras = true; return b; }
+    if (a.alturaLetra) b.al = pct(a.alturaLetra, W);
     const u = a.uniao;
     b.tx = pct(u.x, W); b.ty = pct(u.y, H); b.tw = pct(u.w, W); b.th = pct(u.h, H);
     // área da tradução: no mínimo o texto original com uma folga

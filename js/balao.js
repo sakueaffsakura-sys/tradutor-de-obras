@@ -404,8 +404,28 @@ function analisarJanela(ctx, W, H, txt, area, fator, outros) {
     if (ax1 >= 0) { bx0 = ax0; by0 = ay0; bx1 = ax1; by1 = ay1; }
   }
   const fechado = bordaF === 0;
+  // altura das letras originais (mediana dos pedaços de tinta): para conferir se a tradução não ficou bem menor
+  let alturaLetra = 0;
+  if (nb) {
+    const visto = new Uint8Array(n), fila = new Int32Array(n), alturas = [];
+    for (let s = 0; s < n && alturas.length < 400; s++) {
+      if (!buracos[s] || pode[s] || visto[s]) continue;
+      let ini = 0, fim = 0, y0 = h, y1 = -1;
+      visto[s] = 1; fila[fim++] = s;
+      while (ini < fim) {
+        const p = fila[ini++], x = p % w, y = (p - x) / w;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+        if (x > 0 && buracos[p - 1] && !pode[p - 1] && !visto[p - 1]) { visto[p - 1] = 1; fila[fim++] = p - 1; }
+        if (x < w - 1 && buracos[p + 1] && !pode[p + 1] && !visto[p + 1]) { visto[p + 1] = 1; fila[fim++] = p + 1; }
+        if (p >= w && buracos[p - w] && !pode[p - w] && !visto[p - w]) { visto[p - w] = 1; fila[fim++] = p - w; }
+        if (p < n - w && buracos[p + w] && !pode[p + w] && !visto[p + w]) { visto[p + w] = 1; fila[fim++] = p + w; }
+      }
+      if (fim >= 6) alturas.push(y1 - y0 + 1);
+    }
+    if (alturas.length) { alturas.sort((a, b) => a - b); alturaLetra = alturas[alturas.length >> 1]; }
+  }
   const res = {
-    ...base, liso: true, fechado, R, interior, buracos, nBuracos: nb,
+    ...base, liso: true, fechado, R, interior, buracos, nBuracos: nb, alturaLetra,
     caixaInterior: { x: R.x + ix0, y: R.y + iy0, w: ix1 - ix0 + 1, h: iy1 - iy0 + 1 },
     caixaTexto: nb ? { x: R.x + bx0, y: R.y + by0, w: bx1 - bx0 + 1, h: by1 - by0 + 1 } : null,
   };
