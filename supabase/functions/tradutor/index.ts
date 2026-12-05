@@ -11,7 +11,11 @@
 //   traduzir         { pagina_id, modelo?, idioma_destino?, so_ler? }
 //   traduzir_balao   { pagina_id, imagem, modelo?, contexto?, manual?, dica? } -> { ignorar, motivo, original, traducao, tipo, texto, rotacao }
 //   encurtar         { pagina_id, textos:[{original, traducao, max}] } -> { textos }  (tradução que não coube, mais curta)
-//   repintar         { imagem, mascara, modelo? } -> { imagem }  (IA de imagem redesenha a arte na área da máscara)
+//   repintar         { imagem, mascara, modelo? } -> { imagem }  (IA de imagem redesenha a arte na área da máscara;
+//                                               só com chave de API — o plano do ChatGPT não libera a ferramenta de imagem)
+//   capacidade_imagem                        -> { ok, via, detalhe }  (a conta consegue usar a IA de imagem?)
+//   testar_conexao   { modelo? }             -> { passos:[{id, ok, texto}] }  (conta, modelo, leitura de imagem, IA de imagem)
+// Erros voltam como { erro, tipo, codigo }: tipo = temporario | limite | fatal | indisponivel | pedido.
 //   publicar_capitulo { capitulo_id, usar_original? } -> { paginas:[links], json:{im1,im2,…} } (links públicos fixos)
 //   bettermanga_ligar { codigo } / bettermanga_status / bettermanga_desligar
 //   bettermanga_obra { obra_id } / bettermanga_buscar { busca }
@@ -48,25 +52,98 @@ async function desafioPKCE(verifier: string) {
 
 async function lerResposta(r: Response) {
   const texto = await r.text();
-  try { return JSON.parse(texto); } catch { return { raw: texto }; }
+  try { return JSON.parse(texto); } catch { return { raw: texto.slice(0, 2000) }; }
 }
 
-async function openaiJson(token: string, caminho: string, init: RequestInit = {}) {
-  const r = await fetch(OPENAI + caminho, {
+// ---------- erros da IA: dizem ao site se deve repetir, esperar ou parar ----------
+//   temporario   -> falha passageira (rede, servidor da OpenAI, resposta cortada, demora): repetir
+//   limite       -> muitos pedidos seguidos: esperar um pouco e repetir
+//   fatal        -> sem conexão, limite do plano, modelo inexistente: parar e avisar
+//   indisponivel -> a conta não tem esse recurso (ex.: IA de imagem no plano do ChatGPT): não tentar de novo
+//   pedido       -> o pedido em si tem problema (imagem ruim etc.)
+type TipoErro = "temporario" | "limite" | "fatal" | "indisponivel" | "pedido";
+class ErroIA extends Error {
+  tipo: TipoErro;
+  status: number;
+  codigo: string;
+  constructor(mensagem: string, tipo: TipoErro = "temporario", status = 502, codigo = "") {
+    super(mensagem);
+    this.tipo = tipo;
+    this.status = status;
+    this.codigo = codigo;
+  }
+}
+const espera = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+const codigoDe = (d: any) => String((typeof d?.error === "string" ? d.error : d?.error?.code || d?.error?.type) || d?.code || "");
+const mensagemDe = (d: any) =>
+  String(d?.error?.message || d?.error_description || d?.message || (typeof d?.raw === "string" ? d.raw : "") || "").replace(/\s+/g, " ").trim().slice(0, 300);
+const SEM_IMAGEM = "A conta do ChatGPT não permite a IA de imagem (redesenhar a arte embaixo do texto): a OpenAI só libera isso com chave de API. O texto sobre o desenho é apagado pela limpeza automática do site.";
+const demorou = (ms: number) =>
+  new ErroIA(`A IA demorou demais para responder (mais de ${Math.round(ms / 1000)} s). O site tenta de novo com menos raciocínio.`, "temporario", 504, "tempo");
+
+// Erro da OpenAI (resposta HTTP ou evento do streaming) -> mensagem em português + o que o site deve fazer.
+function erroOpenAI(status: number, d: any, provedor = "chatgpt"): ErroIA {
+  const cod = codigoDe(d), msg = mensagemDe(d), tudo = `${cod} ${msg}`;
+  const param = String(d?.error?.param || "");
+  const original = `OpenAI (${status || cod || "erro"}): ${msg || cod || "sem detalhes"}`;
+  // estes dois o próprio servidor resolve (tenta sem raciocínio / com detalhe "high")
+  if (/reasoning|effort/i.test(`${param} ${msg}`)) return new ErroIA(original, "pedido", 400, cod || "effort");
+  if (/(^|\.)detail$/.test(param) || /'detail'|\.detail\b/.test(msg)) return new ErroIA(original, "pedido", 400, "detail");
+  if (cod === "subscription_sharing_unsupported_capability" || /subscription sharing/i.test(msg)) return new ErroIA(SEM_IMAGEM, "indisponivel", 409, cod || "sem_imagem");
+  if (/usage_limit|usage_not_included|plan_limit|limit_reached/i.test(tudo))
+    return new ErroIA("ChatGPT: o limite de uso do seu plano acabou por agora. Tente mais tarde ou use a chave de API.", "fatal", 429, cod);
+  if (/insufficient_quota|billing/i.test(tudo)) return new ErroIA("A chave de API está sem crédito (quota/billing). Confira em platform.openai.com.", "fatal", 402, cod);
+  if (status === 429 || /rate_limit|too many requests/i.test(tudo))
+    return new ErroIA("OpenAI (429): muitos pedidos seguidos (rate limit). O site espera um pouco e tenta de novo.", "limite", 429, cod || "rate_limit");
+  if (status === 401) {
+    return provedor === "api"
+      ? new ErroIA("A OpenAI recusou a chave de API (401). Confira a chave na aba Conexão IA.", "fatal", 401, cod)
+      : new ErroIA("A conexão com o ChatGPT expirou. Entre de novo na aba Conexão IA.", "fatal", 401, cod);
+  }
+  if (cod === "model_not_found" || /model.{0,60}(does not exist|not found|not available|is not supported|isn't supported)/i.test(msg))
+    return new ErroIA(`O modelo escolhido não existe ou não está liberado na sua conta. Escolha outro na aba Conexão IA. (${msg.slice(0, 140)})`, "fatal", 400, cod || "model_not_found");
+  if (status === 403) return new ErroIA(`A OpenAI recusou o pedido (403): ${msg || cod}`, "fatal", 403, cod);
+  if (/context_length|context window|maximum context|too many tokens|string_above_max_length/i.test(tudo))
+    return new ErroIA("A imagem ou o texto é grande demais para o modelo de uma vez.", "pedido", 413, cod || "context_length");
+  if (/failed to (download|fetch)|timeout while downloading|downloading image/i.test(tudo))
+    return new ErroIA("A OpenAI não conseguiu baixar a imagem da página agora. O site tenta de novo.", "temporario", 503, cod || "download");
+  if (/invalid_image|image_parse|unsupported image|image.{0,30}(too large|invalid|could not|unable)/i.test(tudo))
+    return new ErroIA(`A IA não conseguiu abrir a imagem (${msg.slice(0, 120) || cod}).`, "pedido", 400, cod || "imagem");
+  if (status >= 500 || /server_error|overloaded|temporarily|timed? ?out|try again/i.test(tudo))
+    return new ErroIA(`A OpenAI falhou por um instante (${status || cod || "erro do servidor"}). O site tenta de novo.`, "temporario", 503, cod || "servidor");
+  return new ErroIA(original, "pedido", status >= 400 && status < 500 ? status : 400, cod);
+}
+
+// Requisição com tempo limite (a função do servidor é encerrada em 150 s).
+async function buscar(url: string, init: RequestInit, limiteMs: number) {
+  const ctl = new AbortController();
+  const relogio = setTimeout(() => ctl.abort(), limiteMs);
+  try {
+    return await fetch(url, { ...init, signal: ctl.signal });
+  } catch (e) {
+    if (ctl.signal.aborted) throw demorou(limiteMs);
+    throw new ErroIA(`Não consegui falar com a OpenAI agora (rede: ${(e as Error).message?.slice(0, 80) || "falha"}). O site tenta de novo.`, "temporario", 503, "rede");
+  } finally {
+    clearTimeout(relogio);
+  }
+}
+
+async function openaiJson(token: string, caminho: string, init: RequestInit = {}, provedor = "api", limiteMs = 130_000) {
+  const r = await buscar(OPENAI + caminho, {
     ...init,
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(init.headers || {}) },
-  });
+  }, limiteMs);
   const dados = await lerResposta(r);
-  if (!r.ok) throw new Error(`OpenAI (${r.status}): ${dados?.error?.message || dados?.raw || r.statusText}`);
+  if (!r.ok) throw erroOpenAI(r.status, dados, provedor);
   return dados;
 }
 
-async function postForm(url: string, campos: Record<string, string>) {
-  const r = await fetch(url, {
+async function postForm(url: string, campos: Record<string, string>, limiteMs = 15_000) {
+  const r = await buscar(url, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: new URLSearchParams(campos),
-  });
+  }, limiteMs);
   return { ok: r.ok, status: r.status, dados: await lerResposta(r) };
 }
 
@@ -90,12 +167,25 @@ async function hostIdDo(userId: string) {
   return id;
 }
 
+// "earliest_refresh_at" da OpenAI (segundos, milissegundos ou data) -> ISO, ou null.
+function quandoPodeRenovar(t: any): string | null {
+  const v = t?.earliest_refresh_at;
+  if (v === undefined || v === null || v === "") return null;
+  const n = Number(v);
+  const d = Number.isFinite(n) ? new Date(n < 1e12 ? n * 1000 : n) : new Date(String(v));
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
 async function salvarTokens(userId: string, t: any, extra: Record<string, unknown> = {}) {
   const agora = new Date();
   const dados: Record<string, unknown> = {
     access_token: t.access_token,
     expires_at: new Date(agora.getTime() + (Number(t.expires_in) || 3600) * 1000).toISOString(),
     scopes: t.scope ?? undefined,
+    renovar_apos: quandoPodeRenovar(t),
+    renovando_ate: null,
+    desconectado_em: null,
+    desconectado_motivo: null,
     saved_at: agora.toISOString(),
     updated_at: agora.toISOString(),
     ...extra,
@@ -106,84 +196,162 @@ async function salvarTokens(userId: string, t: any, extra: Record<string, unknow
   await admin.from("credenciais_chatgpt").update(dados).eq("user_id", userId);
 }
 
-// Devolve um access token válido, renovando se faltar pouco para vencer.
-async function tokenChatGPT(userId: string, forcar = false): Promise<string> {
-  let c = await credDo(userId);
-  if (!c?.access_token || !c?.refresh_token || !c?.client_id) throw new Error("Conecte sua conta do ChatGPT na aba Conexão IA.");
-  const vence = c.expires_at ? new Date(c.expires_at).getTime() : 0;
-  if (!forcar && vence - Date.now() > 5 * 60 * 1000) return c.access_token;
-
-  const r = await postForm(`${AUTH}/api/accounts/oauth/token`, {
-    grant_type: "refresh_token",
-    client_id: c.client_id,
-    refresh_token: c.refresh_token,
-    resource: `${OPENAI}`,
-  });
-  if (!r.ok) {
-    // outra tradução pode ter renovado ao mesmo tempo: relê antes de desistir
-    const atual = await credDo(userId);
-    if (atual?.refresh_token && atual.refresh_token !== c.refresh_token && atual.access_token) return atual.access_token;
-    if (r.dados?.error === "invalid_grant") {
-      await admin.from("credenciais_chatgpt").update({ access_token: null, refresh_token: null, expires_at: null }).eq("user_id", userId);
-      throw new Error("A conexão com o ChatGPT expirou. Entre de novo na aba Conexão IA.");
-    }
-    throw new Error(`Não consegui renovar o acesso ao ChatGPT (${r.status}): ${r.dados?.error_description || r.dados?.error || ""}`);
-  }
-  // só grava se ninguém renovou antes (o refresh token muda a cada renovação)
-  const { data: gravado } = await admin.from("credenciais_chatgpt")
-    .update({
-      access_token: r.dados.access_token,
-      refresh_token: r.dados.refresh_token || c.refresh_token,
-      expires_at: new Date(Date.now() + (Number(r.dados.expires_in) || 3600) * 1000).toISOString(),
-      scopes: r.dados.scope || c.scopes,
-      saved_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    })
-    .eq("user_id", userId).eq("refresh_token", c.refresh_token).select("access_token");
-  if (!gravado?.length) { c = await credDo(userId); return c.access_token; }
-  return r.dados.access_token;
+// Renova 5 min antes de vencer, mas não antes do "earliest_refresh_at" que a OpenAI mandou
+// (a não ser que o token já esteja vencendo).
+const MARGEM_RENOVAR = 5 * 60 * 1000;
+const restaDo = (c: any) => (c?.expires_at ? new Date(c.expires_at).getTime() : 0) - Date.now();
+function precisaRenovar(c: any) {
+  const resta = restaDo(c);
+  if (resta > MARGEM_RENOVAR) return false;
+  const apos = c.renovar_apos ? new Date(c.renovar_apos).getTime() : 0;
+  return !(apos && Date.now() < apos && resta > 30_000);
 }
 
-// Chamada à Responses API com streaming (obrigatório para o plano do ChatGPT).
-async function responsesStream(token: string, corpo: Record<string, unknown>) {
-  const r = await fetch(`${OPENAI}/responses`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "text/event-stream" },
-    body: JSON.stringify({ ...corpo, store: false, stream: true }),
-  });
-  if (!r.ok || !r.body) {
-    const d = await lerResposta(r);
-    throw new Error(`OpenAI (${r.status}): ${d?.error?.message || d?.raw || r.statusText}`);
+// Devolve um access token válido. A renovação é feita por UMA chamada de cada vez (trava no banco):
+// o refresh token muda a cada renovação, e duas renovações ao mesmo tempo usariam o mesmo token
+// velho — a OpenAI trata isso como reuso e derruba a conexão (era o que desconectava no meio do lote).
+async function tokenChatGPT(userId: string, forcar = false): Promise<string> {
+  let visto: string | null = null;
+  for (let volta = 0; volta < 50; volta++) {
+    const c = await credDo(userId);
+    if (!c?.access_token || !c?.refresh_token || !c?.client_id) {
+      throw new ErroIA(
+        c?.desconectado_motivo ? `A conexão com o ChatGPT caiu: ${c.desconectado_motivo} Entre de novo na aba Conexão IA.` : "Conecte sua conta do ChatGPT na aba Conexão IA.",
+        "fatal", 401, "sem_conexao",
+      );
+    }
+    if (visto === null) visto = c.refresh_token;
+    if (c.refresh_token !== visto) return c.access_token; // outra chamada renovou enquanto esta esperava
+    if (!forcar && !precisaRenovar(c)) return c.access_token;
+    const { data: pegou, error } = await admin.rpc("tdo_travar_renovacao", { p_user: userId, p_refresh: c.refresh_token, p_segundos: 25 });
+    if (error) {
+      console.error(JSON.stringify({ evento: "trava_renovacao", erro: error.message }));
+      return await renovarToken(userId, c);
+    }
+    if (pegou === true) return await renovarToken(userId, c);
+    // outra chamada está renovando agora: enquanto o token atual valer, usa ele; senão espera a renovação
+    if (!forcar && restaDo(c) > 20_000) return c.access_token;
+    await espera(450 + Math.random() * 300);
   }
-  const leitor = r.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "", texto = "", concluido = false, uso = null, imagem: string | null = null;
-  while (true) {
-    const { value, done } = await leitor.read();
-    if (done) break;
-    buffer += value;
-    let i;
-    while ((i = buffer.indexOf("\n\n")) >= 0) {
-      const bloco = buffer.slice(0, i);
-      buffer = buffer.slice(i + 2);
-      const dados = bloco.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("");
-      if (!dados || dados === "[DONE]") continue;
-      let ev: any;
-      try { ev = JSON.parse(dados); } catch { continue; }
-      if (ev.type === "response.output_text.delta") texto += ev.delta || "";
-      else if (ev.type === "response.output_item.done" && ev.item?.type === "image_generation_call" && ev.item.result) imagem = ev.item.result;
-      else if (ev.type === "response.completed") { concluido = true; uso = ev.response?.usage || null; }
-      else if (ev.type === "response.failed" || ev.type === "error") {
-        const cod = ev.response?.error?.code || ev.error?.code || ev.code || "";
-        const msg = ev.response?.error?.message || ev.error?.message || ev.message || "falha";
-        if (/usage_limit|usage_unavailable/.test(cod)) throw new Error("ChatGPT: o limite de uso do seu plano acabou por agora. Tente mais tarde ou use a chave de API.");
-        throw new Error(`OpenAI: ${msg}${cod ? ` (${cod})` : ""}`);
-      } else if (ev.type === "response.incomplete") {
-        throw new Error(`OpenAI: resposta incompleta (${ev.response?.incomplete_details?.reason || "motivo desconhecido"})`);
+  throw new ErroIA("A renovação do acesso ao ChatGPT está demorando. O site tenta de novo.", "temporario", 503, "renovando");
+}
+
+async function renovarToken(userId: string, c: any): Promise<string> {
+  const soltar = () => admin.from("credenciais_chatgpt").update({ renovando_ate: null }).eq("user_id", userId).eq("refresh_token", c.refresh_token);
+  let r;
+  try {
+    r = await postForm(`${AUTH}/api/accounts/oauth/token`, {
+      grant_type: "refresh_token",
+      client_id: c.client_id,
+      refresh_token: c.refresh_token,
+      resource: OPENAI,
+    });
+  } catch {
+    await soltar();
+    throw new ErroIA("Não consegui falar com o login do ChatGPT agora (rede). O site tenta de novo.", "temporario", 503, "rede");
+  }
+  if (!r.ok) {
+    await soltar();
+    const cod = codigoDe(r.dados), desc = mensagemDe(r.dados), tudo = `${cod} ${desc}`;
+    console.error(JSON.stringify({ evento: "renovar_token", status: r.status, codigo: cod, mensagem: desc.slice(0, 200) }));
+    const cedo = /too.?early|earliest/i.test(tudo) || (!!c.renovar_apos && Date.now() < new Date(c.renovar_apos).getTime());
+    const morto = /invalid_grant|refresh_token_(reused|expired|invalidated|revoked)|token_revoked|invalid_token/i.test(tudo);
+    if (morto && !cedo) {
+      const atual = await credDo(userId);
+      if (atual?.refresh_token && atual.refresh_token !== c.refresh_token && atual.access_token) return atual.access_token;
+      const motivo = /reused/i.test(tudo) ? "o acesso foi renovado duas vezes ao mesmo tempo e a OpenAI cancelou a sessão."
+        : /expired/i.test(tudo) ? "a sessão salva venceu."
+        : /revoked|invalidated/i.test(tudo) ? "o acesso foi cancelado no ChatGPT (Configurações → Conexões de login)."
+        : "o ChatGPT não aceitou mais a sessão salva.";
+      await admin.from("credenciais_chatgpt").update({
+        access_token: null, refresh_token: null, expires_at: null, renovando_ate: null, renovar_apos: null,
+        desconectado_em: new Date().toISOString(), desconectado_motivo: `${motivo} (${cod || r.status})`,
+      }).eq("user_id", userId).eq("refresh_token", c.refresh_token);
+      throw new ErroIA(`A conexão com o ChatGPT expirou: ${motivo} Entre de novo na aba Conexão IA.`, "fatal", 401, cod || "invalid_grant");
+    }
+    if (r.status === 429 || cedo) {
+      if (restaDo(c) > 15_000) return c.access_token; // ainda vale: usa e renova depois
+      throw new ErroIA("O login do ChatGPT pediu para esperar um pouco antes de renovar o acesso. O site tenta de novo.", "limite", 429, cod || "renovar_cedo");
+    }
+    throw new ErroIA(`Não consegui renovar o acesso ao ChatGPT (${r.status}${cod ? `: ${cod}` : ""}). O site tenta de novo.`, "temporario", 503, cod || "renovar");
+  }
+  const d = r.dados;
+  const agora = Date.now();
+  const novo: Record<string, unknown> = {
+    access_token: d.access_token,
+    refresh_token: d.refresh_token || c.refresh_token,
+    expires_at: new Date(agora + (Number(d.expires_in) || 3600) * 1000).toISOString(),
+    renovar_apos: quandoPodeRenovar(d),
+    scopes: d.scope || c.scopes,
+    renovando_ate: null,
+    desconectado_em: null,
+    desconectado_motivo: null,
+    saved_at: new Date(agora).toISOString(),
+    updated_at: new Date(agora).toISOString(),
+  };
+  if (d.id_token) novo.id_token = d.id_token;
+  // só grava se a linha ainda for a mesma (um login novo no meio do caminho vale mais)
+  const { data: gravado, error } = await admin.from("credenciais_chatgpt").update(novo)
+    .eq("user_id", userId).eq("refresh_token", c.refresh_token).select("user_id");
+  console.log(JSON.stringify({ evento: "renovar_token", ok: true, gravou: !!gravado?.length, erro: error?.message, expira_em_s: d.expires_in, renovar_apos: novo.renovar_apos }));
+  return d.access_token;
+}
+
+// Chamada à Responses API com streaming (obrigatório para o plano do ChatGPT), com tempo limite.
+const LIMITE_IA_MS = 130_000;
+async function responsesStream(token: string, corpo: Record<string, unknown>, limiteMs = LIMITE_IA_MS) {
+  const ctl = new AbortController();
+  const relogio = setTimeout(() => ctl.abort(), limiteMs);
+  try {
+    let r: Response;
+    try {
+      r = await fetch(`${OPENAI}/responses`, {
+        method: "POST",
+        signal: ctl.signal,
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({ ...corpo, store: false, stream: true }),
+      });
+    } catch (e) {
+      if (ctl.signal.aborted) throw demorou(limiteMs);
+      throw new ErroIA(`Não consegui falar com a OpenAI agora (rede: ${(e as Error).message?.slice(0, 80) || "falha"}). O site tenta de novo.`, "temporario", 503, "rede");
+    }
+    if (!r.ok || !r.body) throw erroOpenAI(r.status, await lerResposta(r), "chatgpt");
+    const leitor = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "", texto = "", concluido = false, uso = null, imagem: string | null = null;
+    while (true) {
+      let pedaco;
+      try { pedaco = await leitor.read(); }
+      catch {
+        if (ctl.signal.aborted) throw demorou(limiteMs);
+        throw new ErroIA("A conexão com a OpenAI caiu no meio da resposta. O site tenta de novo.", "temporario", 503, "stream");
+      }
+      if (pedaco.done) break;
+      buffer += pedaco.value;
+      let i;
+      while ((i = buffer.indexOf("\n\n")) >= 0) {
+        const bloco = buffer.slice(0, i);
+        buffer = buffer.slice(i + 2);
+        const dados = bloco.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("");
+        if (!dados || dados === "[DONE]") continue;
+        let ev: any;
+        try { ev = JSON.parse(dados); } catch { continue; }
+        if (ev.type === "response.output_text.delta") texto += ev.delta || "";
+        else if (ev.type === "response.output_item.done" && ev.item?.type === "image_generation_call" && ev.item.result) imagem = ev.item.result;
+        else if (ev.type === "response.completed") { concluido = true; uso = ev.response?.usage || null; }
+        else if (ev.type === "response.failed" || ev.type === "error") {
+          throw erroOpenAI(0, { error: ev.response?.error || ev.error || { code: ev.code, message: ev.message } }, "chatgpt");
+        } else if (ev.type === "response.incomplete") {
+          const motivo = String(ev.response?.incomplete_details?.reason || "");
+          if (/content/i.test(motivo)) throw new ErroIA("A OpenAI recusou esta imagem pelo filtro de conteúdo.", "pedido", 422, "content_filter");
+          throw new ErroIA(`A resposta da IA ficou incompleta (${motivo || "motivo desconhecido"}). O site tenta de novo com menos raciocínio.`, "temporario", 503, motivo || "incompleta");
+        }
       }
     }
+    if (!concluido) throw new ErroIA("A resposta da OpenAI terminou antes de concluir. O site tenta de novo.", "temporario", 503, "incompleta");
+    return { texto, uso, imagem };
+  } finally {
+    clearTimeout(relogio);
   }
-  if (!concluido) throw new Error("OpenAI: a resposta terminou antes de concluir.");
-  return { texto, uso, imagem };
 }
 
 // ---------- tradução ----------
@@ -288,8 +456,9 @@ Coordenadas em porcentagem da imagem (0-100). Se estiver tudo certo: {"ok":true,
 function lerJson(conteudo: string) {
   try { return JSON.parse(conteudo); } catch {
     const m = conteudo.match(/\{[\s\S]*\}/);
-    if (!m) throw new Error("A IA não devolveu a resposta no formato esperado. Tente de novo ou troque o modelo.");
-    return JSON.parse(m[0]);
+    try { if (m) return JSON.parse(m[0]); } catch { /* abaixo */ }
+    // resposta cortada ou fora do formato: costuma dar certo na segunda vez
+    throw new ErroIA("A IA não devolveu a resposta no formato esperado. O site tenta de novo.", "temporario", 502, "formato");
   }
 }
 
@@ -339,7 +508,7 @@ function lerBaloes(conteudo: string, e: Escopo) {
 }
 
 async function provedorDo(userId: string) {
-  const { data } = await admin.from("configuracoes").select("provedor").eq("user_id", userId).maybeSingle();
+  const { data } = await admin.from("tr_configuracoes").select("provedor").eq("user_id", userId).maybeSingle();
   const pref = data?.provedor || "api";
   const c = await credDo(userId);
   const temChatgpt = !!(c?.refresh_token);
@@ -363,35 +532,71 @@ async function comEsforco<T>(modelo: string, pedido: unknown, fazer: (esforco: s
     try { const r = await fazer(e); esforcoAceito.set(modelo, e); return r; }
     catch (err) {
       ultimo = err;
-      if (!e || !/reasoning|effort|unsupported|not supported|não suport/i.test((err as Error).message)) throw err;
+      const tipo = (err as ErroIA).tipo;
+      if (!e || (tipo && tipo !== "pedido") || !/reasoning|effort|unsupported|not supported/i.test((err as Error).message)) throw err;
     }
   }
   throw ultimo;
 }
 
+// Modelos da conta do ChatGPT (com nome, descrição, se lê imagem, se vai ser aposentado...), guardados 30 min.
+const modelosCache = new Map<string, { quando: number; mapa: Map<string, any> }>();
+async function modelosChatGPT(userId: string, novo = false) {
+  const c = modelosCache.get(userId);
+  if (c && !novo && Date.now() - c.quando < 30 * 60 * 1000) return c.mapa;
+  const tk = await tokenChatGPT(userId);
+  const dados = await openaiJson(tk, "/models", {}, "chatgpt", 20_000);
+  const mapa = new Map<string, any>();
+  const lista: any[] = Array.isArray(dados.models) ? dados.models : (dados.data || []).map((m: any) => ({ ...m, slug: m?.id }));
+  for (const m of lista) if (m?.slug) mapa.set(m.slug, m);
+  modelosCache.set(userId, { quando: Date.now(), mapa });
+  return mapa;
+}
+// Detalhe da imagem: "original" (resolução cheia: lê melhor letra pequena) quando o modelo aceita.
+const semOriginal = new Set<string>();
+async function detalheImagem(userId: string, modelo: string) {
+  if (semOriginal.has(modelo)) return "high";
+  try { return (await modelosChatGPT(userId)).get(modelo)?.supports_image_detail_original ? "original" : "high"; }
+  catch { return "high"; }
+}
+
 // Pergunta ao modelo (plano do ChatGPT ou chave de API) com texto + imagens. Devolve o texto da resposta.
 async function perguntarModelo(userId: string, provedor: string, modelo: string, sistema: string, pedido: string, imagens: string[], esforcoPedido: unknown = null) {
   if (provedor === "chatgpt") {
+    let detalhe = imagens.length ? await detalheImagem(userId, modelo) : "high";
     return await comEsforco(modelo, esforcoPedido, async (esforco) => {
-      const corpo: Record<string, unknown> = {
-        model: modelo,
-        instructions: sistema,
-        input: [{ role: "user", content: [
-          { type: "input_text", text: pedido },
-          ...imagens.map((url) => ({ type: "input_image", image_url: url, detail: "high" })),
-        ] }],
+      const corpo = () => {
+        const c: Record<string, unknown> = {
+          model: modelo,
+          instructions: sistema,
+          input: [{ role: "user", content: [
+            { type: "input_text", text: pedido },
+            ...imagens.map((url) => ({ type: "input_image", image_url: url, detail: detalhe })),
+          ] }],
+        };
+        if (esforco) c.reasoning = { effort: esforco };
+        return c;
       };
-      if (esforco) corpo.reasoning = { effort: esforco };
-      let tk = await tokenChatGPT(userId);
-      try { return (await responsesStream(tk, corpo)).texto; }
+      const enviar = async () => {
+        let tk = await tokenChatGPT(userId);
+        try { return (await responsesStream(tk, corpo())).texto; }
+        catch (err) {
+          if ((err as ErroIA).status !== 401) throw err;
+          tk = await tokenChatGPT(userId, true); // token recusado: renova e tenta uma vez
+          return (await responsesStream(tk, corpo())).texto;
+        }
+      };
+      try { return await enviar(); }
       catch (err) {
-        if (!/OpenAI \(401\)/.test((err as Error).message)) throw err;
-        tk = await tokenChatGPT(userId, true);
-        return (await responsesStream(tk, corpo)).texto;
+        if (detalhe !== "original" || (err as ErroIA).codigo !== "detail") throw err;
+        semOriginal.add(modelo);
+        detalhe = "high";
+        return await enviar();
       }
     });
   }
-  const chave = (await chaveDo(userId))!;
+  const chave = await chaveDo(userId);
+  if (!chave) throw new ErroIA("Salve uma chave de API ou conecte o ChatGPT na aba Conexão IA.", "fatal", 400, "sem_chave");
   return await comEsforco(modelo, esforcoPedido, async (esforco) => {
     const corpo: Record<string, unknown> = {
       model: modelo,
@@ -405,7 +610,7 @@ async function perguntarModelo(userId: string, provedor: string, modelo: string,
       ],
     };
     if (esforco) corpo.reasoning_effort = esforco;
-    const resposta = await openaiJson(chave, "/chat/completions", { method: "POST", body: JSON.stringify(corpo) });
+    const resposta = await openaiJson(chave, "/chat/completions", { method: "POST", body: JSON.stringify(corpo) }, "api");
     return resposta?.choices?.[0]?.message?.content || "{}";
   });
 }
@@ -414,6 +619,8 @@ async function perguntarModelo(userId: string, provedor: string, modelo: string,
 const PROMPT_REPINTAR = `This is a crop of a comic/manhwa page. Inside the masked (transparent) area there is lettering (speech text or sound effects) drawn over the artwork.
 Remove ALL lettering in the masked area and repaint the artwork that was underneath, continuing exactly the surrounding drawing: same line art, colors, shading, gradients, screentone, hair strands, clothing folds and background texture.
 Do not add any text, letters, numbers, speech bubbles, logos or new objects. Do not change anything outside the masked area. Keep the same art style and resolution.`;
+// imagem vermelha 32x32 usada no "Testar conexão" (confere se o modelo lê imagens)
+const IMAGEM_TESTE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAALElEQVR42u3NMQEAMAgAIF0Gb/uHMsxK6AcFyKmOSy+OCQQCgUAgEAgEgi0fWVQBTnN+P0sAAAAASUVORK5CYII=";
 const dataParaBytes = (u: string) => Uint8Array.from(atob(u.slice(u.indexOf(",") + 1)), (c) => c.charCodeAt(0));
 let modeloImagemCache: string | null = null;
 async function modeloImagemApi(chave: string) {
@@ -439,17 +646,21 @@ async function repintarApi(chave: string, imagem: string, mascara: string, promp
     fd.append("size", "auto");
     fd.append("n", "1");
     if (fidelidade) fd.append("input_fidelity", "high");
-    const r = await fetch(`${OPENAI}/images/edits`, { method: "POST", headers: { Authorization: `Bearer ${chave}` }, body: fd });
+    const r = await buscar(`${OPENAI}/images/edits`, { method: "POST", headers: { Authorization: `Bearer ${chave}` }, body: fd }, 130_000);
     const d = await lerResposta(r);
-    if (!r.ok) throw new Error(`OpenAI (${r.status}): ${d?.error?.message || d?.raw || r.statusText}`);
+    if (!r.ok) throw erroOpenAI(r.status, d, "api");
     const b64 = d?.data?.[0]?.b64_json;
-    if (!b64) throw new Error("A IA de imagem não devolveu imagem.");
+    if (!b64) throw new ErroIA("A IA de imagem não devolveu imagem. O site tenta de novo.", "temporario", 502, "sem_resultado");
     return b64 as string;
   };
   try { return await tentar(true); }
   catch (e) { if (/input_fidelity/i.test((e as Error).message)) return await tentar(false); throw e; }
 }
+// Pelo plano do ChatGPT a OpenAI hoje recusa a ferramenta de imagem (só com chave de API).
+// Fica aqui para o dia em que liberar; enquanto isso, a resposta "indisponivel" é lembrada por 6 h.
+const semImagemAte = new Map<string, number>();
 async function repintarChatGPT(userId: string, modelo: string, imagem: string, mascara: string, prompt: string) {
+  if ((semImagemAte.get(userId) || 0) > Date.now()) throw new ErroIA(SEM_IMAGEM, "indisponivel", 409, "sem_imagem");
   const corpo = (fidelidade: boolean) => ({
     model: modelo,
     instructions: "You edit comic pages. Always answer by calling the image generation tool with the edited image.",
@@ -461,16 +672,49 @@ async function repintarChatGPT(userId: string, modelo: string, imagem: string, m
     let tk = await tokenChatGPT(userId);
     try { return await responsesStream(tk, corpo(fidelidade)); }
     catch (err) {
-      if (!/OpenAI \(401\)/.test((err as Error).message)) throw err;
+      if ((err as ErroIA).status !== 401) throw err;
       tk = await tokenChatGPT(userId, true);
       return await responsesStream(tk, corpo(fidelidade));
     }
   };
   let r;
-  try { r = await enviar(true); }
-  catch (e) { if (/input_fidelity/i.test((e as Error).message)) r = await enviar(false); else throw e; }
-  if (!r.imagem) throw new Error("A IA de imagem não devolveu imagem (o modelo escolhido pode não ter geração de imagem; tente outro modelo).");
+  try {
+    try { r = await enviar(true); }
+    catch (e) { if (/input_fidelity/i.test((e as Error).message)) r = await enviar(false); else throw e; }
+  } catch (e) {
+    if ((e as ErroIA).tipo === "indisponivel") semImagemAte.set(userId, Date.now() + 6 * 3600_000);
+    throw e;
+  }
+  if (!r.imagem) throw new ErroIA("A IA de imagem não devolveu imagem. O site tenta de novo.", "temporario", 502, "sem_resultado");
   return r.imagem;
+}
+
+// A conta consegue redesenhar a arte? Com chave de API, sim. Pelo plano do ChatGPT: pergunta à OpenAI
+// de graça (a ferramenta de imagem vai no pedido, mas o modelo é proibido de usá-la) e lembra por 6 h.
+const sondaImagem = new Map<string, { ate: number; r: { ok: boolean | null; via: string | null; detalhe: string } }>();
+async function capacidadeImagem(userId: string, provedor: string | null, modelo: string) {
+  if (await chaveDo(userId)) return { ok: true, via: "api", detalhe: "Redesenho da arte disponível pela chave de API (a OpenAI cobra por imagem)." };
+  if (provedor !== "chatgpt") return { ok: false, via: null, detalhe: "Conecte uma conta para usar a IA de imagem." };
+  const guardado = sondaImagem.get(userId);
+  if (guardado && guardado.ate > Date.now()) return guardado.r;
+  let r: { ok: boolean | null; via: string | null; detalhe: string };
+  try {
+    const tk = await tokenChatGPT(userId);
+    await responsesStream(tk, {
+      model: modelo,
+      instructions: "Responda só OK.",
+      input: [{ role: "user", content: [{ type: "input_text", text: "OK" }] }],
+      tools: [{ type: "image_generation" }],
+      tool_choice: "none",
+    }, 30_000);
+    r = { ok: true, via: "chatgpt", detalhe: "Redesenho da arte disponível pela conta do ChatGPT." };
+  } catch (e) {
+    if ((e as ErroIA).tipo !== "indisponivel") return { ok: null, via: null, detalhe: `Não deu para conferir a IA de imagem agora: ${(e as Error).message}` };
+    r = { ok: false, via: null, detalhe: SEM_IMAGEM };
+  }
+  sondaImagem.set(userId, { ate: Date.now() + 6 * 3600_000, r });
+  if (r.ok === false) semImagemAte.set(userId, Date.now() + 6 * 3600_000);
+  return r;
 }
 
 // ---------- importação direta (botão no comix.to) ----------
@@ -501,13 +745,13 @@ function limparObra(o: any) {
 async function obraDaFonte(userId: string, o: any, atualizar: boolean) {
   const d = limparObra(o);
   if (!d.fonte_url || !d.titulo) throw new Error("Dados da obra incompletos.");
-  const { data: existe } = await admin.from("obras").select("id, titulo").eq("user_id", userId).eq("fonte_url", d.fonte_url).maybeSingle();
+  const { data: existe } = await admin.from("tr_obras").select("id, titulo").eq("user_id", userId).eq("fonte_url", d.fonte_url).maybeSingle();
   if (existe) {
-    if (atualizar) await admin.from("obras").update(d).eq("id", existe.id);
+    if (atualizar) await admin.from("tr_obras").update(d).eq("id", existe.id);
     return { obra_id: existe.id, criada: false };
   }
-  const { data: cfg } = await admin.from("configuracoes").select("idioma_destino").eq("user_id", userId).maybeSingle();
-  const { data: nova, error } = await admin.from("obras")
+  const { data: cfg } = await admin.from("tr_configuracoes").select("idioma_destino").eq("user_id", userId).maybeSingle();
+  const { data: nova, error } = await admin.from("tr_obras")
     .insert({ ...d, user_id: userId, idioma_destino: cfg?.idioma_destino || "Português (Brasil)" }).select("id").single();
   if (error) throw error;
   return { obra_id: nova.id, criada: true };
@@ -522,15 +766,15 @@ async function receberPagina(req: Request) {
   const capId = req.headers.get("x-capitulo") || "";
   const ordem = Number(req.headers.get("x-ordem"));
   if (!Number.isInteger(ordem) || ordem < 1) return json({ erro: "Ordem inválida." }, 400);
-  const { data: cap } = await admin.from("capitulos").select("id, obra_id, user_id").eq("id", capId).maybeSingle();
+  const { data: cap } = await admin.from("tr_capitulos").select("id, obra_id, user_id").eq("id", capId).maybeSingle();
   if (!cap || cap.user_id !== userId) return json({ erro: "Capítulo não encontrado." }, 404);
   const bytes = new Uint8Array(await req.arrayBuffer());
   if (bytes.length < 100 || bytes.length > 20 * 1024 * 1024) return json({ erro: "Imagem vazia ou grande demais." }, 400);
   const path = `${userId}/${cap.obra_id}/${cap.id}/${String(ordem).padStart(3, "0")}-${crypto.randomUUID().slice(0, 8)}.${EXT[tipo]}`;
   const { error: e1 } = await admin.storage.from("obras").upload(path, bytes, { contentType: tipo, upsert: true });
   if (e1) throw e1;
-  const { data: antiga } = await admin.from("paginas").select("original_path, traduzida_path").eq("capitulo_id", cap.id).eq("ordem", ordem).maybeSingle();
-  const { error: e2 } = await admin.from("paginas").upsert({
+  const { data: antiga } = await admin.from("tr_paginas").select("original_path, traduzida_path").eq("capitulo_id", cap.id).eq("ordem", ordem).maybeSingle();
+  const { error: e2 } = await admin.from("tr_paginas").upsert({
     capitulo_id: cap.id, user_id: userId, ordem, original_path: path, traduzida_path: null,
     status: "pendente", baloes: [], erro: null, retoques: [], ignorados: [], manual: false, updated_at: new Date().toISOString(),
   }, { onConflict: "capitulo_id,ordem" });
@@ -588,9 +832,9 @@ async function copiarParaPublico(origem: string, destino: string) {
 
 // Copia as páginas do capítulo para o bucket público (só as que mudaram) e devolve os links em ordem.
 async function publicarCapitulo(userId: string, capId: string, usarOriginal = false) {
-  const { data: cap } = await admin.from("capitulos").select("id, user_id, obra_id, numero, titulo").eq("id", capId).maybeSingle();
+  const { data: cap } = await admin.from("tr_capitulos").select("id, user_id, obra_id, numero, titulo").eq("id", capId).maybeSingle();
   if (!cap || cap.user_id !== userId) throw new Error("Capítulo não encontrado.");
-  const { data: pgs, error } = await admin.from("paginas")
+  const { data: pgs, error } = await admin.from("tr_paginas")
     .select("id, ordem, original_path, traduzida_path, publica_path, publica_origem").eq("capitulo_id", capId).order("ordem");
   if (error) throw error;
   if (!pgs?.length) throw new Error(`O capítulo ${Number(cap.numero)} não tem páginas.`);
@@ -605,7 +849,7 @@ async function publicarCapitulo(userId: string, capId: string, usarOriginal = fa
     if (p.publica_origem !== origem || p.publica_path !== destino) {
       await copiarParaPublico(origem, destino);
       if (p.publica_path && p.publica_path !== destino) await admin.storage.from(PUBLICAS).remove([p.publica_path]);
-      await admin.from("paginas").update({ publica_path: destino, publica_origem: origem }).eq("id", p.id);
+      await admin.from("tr_paginas").update({ publica_path: destino, publica_origem: origem }).eq("id", p.id);
     }
     return linkPublico(destino, origem);
   }), 6);
@@ -619,7 +863,7 @@ async function publicarCapa(userId: string, obra: any): Promise<string | null> {
     const destino = `${userId}/${obra.id}/capa.${extDe(origem)}`;
     if (obra.capa_publica_origem !== origem || !obra.capa_publica) {
       await copiarParaPublico(origem, destino);
-      await admin.from("obras").update({ capa_publica: linkPublico(destino, origem), capa_publica_origem: origem }).eq("id", obra.id);
+      await admin.from("tr_obras").update({ capa_publica: linkPublico(destino, origem), capa_publica_origem: origem }).eq("id", obra.id);
     }
     return linkPublico(destino, origem);
   }
@@ -636,7 +880,7 @@ async function publicarCapa(userId: string, obra: any): Promise<string | null> {
         const { error } = await admin.storage.from(PUBLICAS).upload(destino, bytes, { contentType: tipo, upsert: true });
         if (!error) {
           const link = linkPublico(destino, obra.capa_url);
-          await admin.from("obras").update({ capa_publica: link, capa_publica_origem: obra.capa_url }).eq("id", obra.id);
+          await admin.from("tr_obras").update({ capa_publica: link, capa_publica_origem: obra.capa_url }).eq("id", obra.id);
           return link;
         }
       }
@@ -677,7 +921,7 @@ async function codigoBM(userId: string) {
   return data.codigo as string;
 }
 async function obraDoUsuario(userId: string, obraId: unknown) {
-  const { data: obra } = await admin.from("obras").select("*").eq("id", String(obraId || "")).maybeSingle();
+  const { data: obra } = await admin.from("tr_obras").select("*").eq("id", String(obraId || "")).maybeSingle();
   if (!obra || obra.user_id !== userId) throw new Error("Obra não encontrada.");
   return obra as any;
 }
@@ -685,10 +929,13 @@ async function obraDoUsuario(userId: string, obraId: unknown) {
 // ---------- servidor ----------
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  let acaoAtual = "";
+  const inicio = Date.now();
   try {
     if (req.headers.get("x-token") && (req.headers.get("content-type") || "").startsWith("image/")) return await receberPagina(req);
     const corpo = await req.json().catch(() => ({}));
     const acao = corpo.acao as string;
+    acaoAtual = String(acao || "");
 
     // ações do botão de importação (autenticadas pelo token do botão)
     if (acao === "importar_obra" || acao === "importar_capitulo" || acao === "importar_verificar") {
@@ -700,13 +947,13 @@ Deno.serve(async (req) => {
       const { obra_id } = await obraDaFonte(userId, corpo.obra, false);
       const numero = Number(corpo.numero);
       if (!Number.isFinite(numero)) return json({ erro: "Número do capítulo inválido." }, 400);
-      const { data: existe } = await admin.from("capitulos").select("id, paginas(ordem)").eq("obra_id", obra_id).eq("numero", numero).maybeSingle();
+      const { data: existe } = await admin.from("tr_capitulos").select("id, paginas:tr_paginas(ordem)").eq("obra_id", obra_id).eq("numero", numero).maybeSingle();
       if (existe) {
         const ja = (existe as any).paginas.map((p: any) => p.ordem);
         if (ja.length >= Number(corpo.total || 0) && !corpo.substituir) return json({ obra_id, capitulo_id: existe.id, pular: true, existentes: ja });
         return json({ obra_id, capitulo_id: existe.id, existentes: corpo.substituir ? [] : ja });
       }
-      const { data: cap, error } = await admin.from("capitulos")
+      const { data: cap, error } = await admin.from("tr_capitulos")
         .insert({ obra_id, user_id: userId, numero, titulo: corpo.titulo ? String(corpo.titulo).slice(0, 200) : null, fonte_url: corpo.fonte_url ? String(corpo.fonte_url).slice(0, 1000) : null })
         .select("id").single();
       if (error) throw error;
@@ -725,7 +972,7 @@ Deno.serve(async (req) => {
     const token = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
     const { data: u } = await admin.auth.getUser(token);
     const user = u?.user;
-    if (!user) return json({ erro: "Faça login novamente." }, 401);
+    if (!user) return json({ erro: "Faça login novamente.", tipo: "fatal" }, 401);
 
     if (acao === "status") {
       const chave = await chaveDo(user.id);
@@ -736,7 +983,9 @@ Deno.serve(async (req) => {
         provedor,
         final: chave ? chave.slice(-4) : null,
         chave: chave ? { final: chave.slice(-4) } : null,
-        chatgpt: c?.refresh_token ? { email: c.email } : null,
+        chatgpt: c?.refresh_token ? { email: c.email, expira: c.expires_at } : null,
+        // conexão que caiu sozinha (para o site explicar o porquê)
+        caiu: !c?.refresh_token && c?.desconectado_motivo ? { em: c.desconectado_em, motivo: c.desconectado_motivo, email: c.email } : null,
       });
     }
 
@@ -763,7 +1012,7 @@ Deno.serve(async (req) => {
 
     if (acao === "usar_provedor") {
       const provedor = corpo.provedor === "chatgpt" ? "chatgpt" : "api";
-      await admin.from("configuracoes").upsert({ user_id: user.id, provedor, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
+      await admin.from("tr_configuracoes").upsert({ user_id: user.id, provedor, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
       return json({ ok: true, provedor });
     }
 
@@ -851,7 +1100,7 @@ Deno.serve(async (req) => {
         email: (payload as any).email || anterior?.email || null,
         subject: payload.sub,
       });
-      await admin.from("configuracoes").upsert({ user_id: user.id, provedor: "chatgpt", updated_at: new Date().toISOString() }, { onConflict: "user_id" });
+      await admin.from("tr_configuracoes").upsert({ user_id: user.id, provedor: "chatgpt", updated_at: new Date().toISOString() }, { onConflict: "user_id" });
       return json({ ok: true, email: (payload as any).email || null });
     }
 
@@ -868,8 +1117,11 @@ Deno.serve(async (req) => {
         } catch { confirmado = false; }
       }
       // mantém client_id e host para um próximo login
-      await admin.from("credenciais_chatgpt").update({ access_token: null, refresh_token: null, id_token: null, expires_at: null, scopes: null }).eq("user_id", user.id);
-      await admin.from("configuracoes").upsert({ user_id: user.id, provedor: "api", updated_at: new Date().toISOString() }, { onConflict: "user_id" });
+      await admin.from("credenciais_chatgpt").update({
+        access_token: null, refresh_token: null, id_token: null, expires_at: null, scopes: null,
+        renovando_ate: null, renovar_apos: null, desconectado_em: null, desconectado_motivo: null,
+      }).eq("user_id", user.id);
+      await admin.from("tr_configuracoes").upsert({ user_id: user.id, provedor: "api", updated_at: new Date().toISOString() }, { onConflict: "user_id" });
       return json({ ok: true, revogado: confirmado });
     }
 
@@ -877,16 +1129,24 @@ Deno.serve(async (req) => {
       const provedor = await provedorDo(user.id);
       if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API primeiro." }, 400);
       if (provedor === "chatgpt") {
-        const tk = await tokenChatGPT(user.id);
-        const dados = await openaiJson(tk, "/models");
-        const lista = Array.isArray(dados.models)
-          ? dados.models.filter((m: any) => !m.visibility || m.visibility === "list").map((m: any) => m.slug || m.id)
-          : (dados.data || []).map((m: any) => m.id);
-        const modelos = lista.filter(Boolean);
-        return json({ modelos, recomendados: modelos.slice(0, 3), provedor });
+        const mapa = await modelosChatGPT(user.id, true);
+        const visiveis = [...mapa.values()].filter((m: any) => !m.visibility || m.visibility === "list")
+          .sort((a: any, b: any) => (Number(a.priority) || 99) - (Number(b.priority) || 99));
+        // só modelos que leem imagem servem para traduzir página
+        const leImagem = (m: any) => !Array.isArray(m.input_modalities) || m.input_modalities.includes("image");
+        const modelos = visiveis.map((m: any) => m.slug);
+        const detalhes = visiveis.map((m: any) => ({
+          id: m.slug,
+          nome: m.display_name || m.slug,
+          descricao: String(m.description || "").slice(0, 200),
+          le_imagem: leImagem(m),
+          trocar_por: m.upgrade?.model || null,
+        }));
+        const recomendados = visiveis.filter((m: any) => leImagem(m) && !m.upgrade?.model).slice(0, 3).map((m: any) => m.slug);
+        return json({ modelos, recomendados, detalhes, provedor });
       }
       const chave = (await chaveDo(user.id))!;
-      const dados = await openaiJson(chave, "/models");
+      const dados = await openaiJson(chave, "/models", {}, "api", 20_000);
       const ids: string[] = (dados.data || [])
         .map((m: any) => m.id as string)
         .filter((id: string) => /^(gpt-|o\d|chatgpt-)/.test(id) && !EXCLUIR.test(id));
@@ -903,21 +1163,21 @@ Deno.serve(async (req) => {
       if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexão IA." }, 400);
 
       const { data: pagina, error: e1 } = await admin
-        .from("paginas")
-        .select("id, user_id, ordem, original_path, capitulo_id, capitulos(numero, obra_id, obras(titulo, tipo, idioma_origem, idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
+        .from("tr_paginas")
+        .select("id, user_id, ordem, original_path, capitulo_id, capitulos:tr_capitulos(numero, obra_id, obras:tr_obras(titulo, tipo, idioma_origem, idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
         .eq("id", corpo.pagina_id)
         .maybeSingle();
       if (e1) throw e1;
       if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
 
-      const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
+      const { data: cfg } = await admin.from("tr_configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
       const cap: any = pagina.capitulos;
       const obra: any = cap?.obras;
       const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
       const destino = String(corpo.idioma_destino || obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)");
 
       const { data: anteriores } = await admin
-        .from("paginas").select("ordem, baloes")
+        .from("tr_paginas").select("ordem, baloes")
         .eq("capitulo_id", pagina.capitulo_id).lt("ordem", pagina.ordem)
         .order("ordem", { ascending: false }).limit(2);
       const contexto = (anteriores || []).reverse()
@@ -932,7 +1192,7 @@ Deno.serve(async (req) => {
       const extra = corpo.contexto_extra ? String(corpo.contexto_extra).slice(0, 4000) : "";
       // so_ler: só devolve a tradução (o site grava depois, junto com o que foi feito à mão)
       const soLer = corpo.so_ler === true;
-      if ((!recorte || parte?.i === 1) && !soLer) await admin.from("paginas").update({ status: "traduzindo", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id);
+      if ((!recorte || parte?.i === 1) && !soLer) await admin.from("tr_paginas").update({ status: "traduzindo", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id);
 
       try {
         let imagem = recorte;
@@ -947,18 +1207,20 @@ Deno.serve(async (req) => {
           contexto: [contexto, extra && `(trechos anteriores desta mesma página)\n${extra}`].filter(Boolean).join("\n"),
         });
 
-        const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [imagem], corpo.esforco);
+        const conteudo = await perguntarModelo(user.id, provedor, modelo, sistema, "Traduza todos os textos desta página e devolva só o JSON.", [imagem as string], corpo.esforco);
         const { baloes, termos } = lerBaloes(conteudo, escopoDa(obra));
         if (!recorte && !soLer) {
-          await admin.from("paginas").update({
+          await admin.from("tr_paginas").update({
             baloes, modelo, status: "traduzida", erro: null, updated_at: new Date().toISOString(),
           }).eq("id", pagina.id);
         }
         return json({ baloes, termos, modelo, provedor });
       } catch (err) {
-        const msg = (err as Error).message || String(err);
-        if (!soLer) await admin.from("paginas").update({ status: "erro", erro: msg, updated_at: new Date().toISOString() }).eq("id", pagina.id);
-        return json({ erro: msg }, 502);
+        const e = err as ErroIA;
+        const msg = e.message || String(err);
+        console.error(JSON.stringify({ acao, erro: msg.slice(0, 300), tipo: e.tipo, codigo: e.codigo, ms: Date.now() - inicio, trecho: parte ? `${parte.i}/${parte.n}` : null }));
+        if (!soLer) await admin.from("tr_paginas").update({ status: "erro", erro: msg, updated_at: new Date().toISOString() }).eq("id", pagina.id);
+        return json({ erro: msg, tipo: e.tipo || "temporario", codigo: e.codigo || "" }, e instanceof ErroIA ? e.status : 502);
       }
     }
 
@@ -968,11 +1230,11 @@ Deno.serve(async (req) => {
       const imagem = String(corpo.imagem || "");
       if (!/^data:image\/(jpeg|png|webp);base64,/.test(imagem) || imagem.length > 8_000_000) return json({ erro: "Recorte de imagem inválido." }, 400);
       const { data: pagina } = await admin
-        .from("paginas")
-        .select("id, user_id, capitulos(obras(titulo, tipo, idioma_origem, idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
+        .from("tr_paginas")
+        .select("id, user_id, capitulos:tr_capitulos(obras:tr_obras(titulo, tipo, idioma_origem, idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
         .eq("id", corpo.pagina_id).maybeSingle();
       if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
-      const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
+      const { data: cfg } = await admin.from("tr_configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
       const obra: any = (pagina.capitulos as any)?.obras;
       const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
       const destino = String(obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)");
@@ -1004,10 +1266,10 @@ Deno.serve(async (req) => {
         max: Math.max(4, Math.min(400, Math.round(Number(t?.max) || 0))),
       })).filter((t: any) => t.traducao.trim());
       if (!textos.length) return json({ textos: [] });
-      const { data: pagina } = await admin.from("paginas")
-        .select("id, user_id, capitulos(obras(titulo, idioma_destino, glossario))").eq("id", corpo.pagina_id).maybeSingle();
+      const { data: pagina } = await admin.from("tr_paginas")
+        .select("id, user_id, capitulos:tr_capitulos(obras:tr_obras(titulo, idioma_destino, glossario))").eq("id", corpo.pagina_id).maybeSingle();
       if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
-      const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
+      const { data: cfg } = await admin.from("tr_configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
       const obra: any = (pagina.capitulos as any)?.obras;
       const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
       const destino = String(obra?.idioma_destino || cfg?.idioma_destino || "Português (Brasil)");
@@ -1028,12 +1290,12 @@ Responda APENAS com JSON: {"textos":["versão curta 0","versão curta 1"]} — u
       const provedor = await provedorDo(user.id);
       if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexão IA." }, 400);
       const { data: pagina } = await admin
-        .from("paginas")
-        .select("id, user_id, original_path, traduzida_path, baloes, capitulos(obras(idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
+        .from("tr_paginas")
+        .select("id, user_id, original_path, traduzida_path, baloes, capitulos:tr_capitulos(obras:tr_obras(idioma_destino, glossario, traduzir_placas, traduzir_sfx))")
         .eq("id", corpo.pagina_id).maybeSingle();
       if (!pagina || pagina.user_id !== user.id) return json({ erro: "Página não encontrada." }, 404);
       if (!pagina.traduzida_path) return json({ erro: "Salve a página traduzida antes de revisar." }, 400);
-      const { data: cfg } = await admin.from("configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
+      const { data: cfg } = await admin.from("tr_configuracoes").select("modelo, idioma_destino").eq("user_id", user.id).maybeSingle();
       const obra: any = (pagina.capitulos as any)?.obras;
       const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
       const { data: u1 } = await admin.storage.from("obras").createSignedUrl(daConta(pagina.original_path, user.id), 900);
@@ -1054,20 +1316,83 @@ Responda APENAS com JSON: {"textos":["versão curta 0","versão curta 1"]} — u
 
     if (acao === "repintar") {
       const provedor = await provedorDo(user.id);
-      if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexões." }, 400);
+      if (!provedor) return json({ erro: "Conecte sua conta do ChatGPT ou uma chave de API na aba Conexões.", tipo: "fatal" }, 400);
       const imagem = String(corpo.imagem || ""), mascara = String(corpo.mascara || "");
-      if (!/^data:image\/(png|jpeg|webp);base64,/.test(imagem) || !/^data:image\/png;base64,/.test(mascara)) return json({ erro: "Imagem ou máscara inválida." }, 400);
-      if (imagem.length > 14_000_000 || mascara.length > 5_000_000) return json({ erro: "Recorte grande demais." }, 400);
+      if (!/^data:image\/(png|jpeg|webp);base64,/.test(imagem) || !/^data:image\/png;base64,/.test(mascara)) return json({ erro: "Imagem ou máscara inválida.", tipo: "pedido" }, 400);
+      if (imagem.length > 14_000_000 || mascara.length > 5_000_000) return json({ erro: "Recorte grande demais.", tipo: "pedido" }, 400);
       const dica = corpo.dica ? `\nThe lettering being removed says: ${String(corpo.dica).slice(0, 300)}` : "";
       const prompt = PROMPT_REPINTAR + dica;
+      // a IA de imagem só funciona com chave de API: se houver uma, ela é usada mesmo traduzindo pelo ChatGPT
+      const chave = await chaveDo(user.id);
       let b64: string;
-      if (provedor === "chatgpt") {
-        const { data: cfg } = await admin.from("configuracoes").select("modelo").eq("user_id", user.id).maybeSingle();
-        b64 = await repintarChatGPT(user.id, String(corpo.modelo || cfg?.modelo || "gpt-5"), imagem, mascara, prompt);
+      if (chave) {
+        b64 = await repintarApi(chave, imagem, mascara, prompt);
       } else {
-        b64 = await repintarApi((await chaveDo(user.id))!, imagem, mascara, prompt);
+        const { data: cfg } = await admin.from("tr_configuracoes").select("modelo").eq("user_id", user.id).maybeSingle();
+        b64 = await repintarChatGPT(user.id, String(corpo.modelo || cfg?.modelo || "gpt-5"), imagem, mascara, prompt);
       }
       return json({ imagem: `data:image/png;base64,${b64}` });
+    }
+
+    // a conta consegue redesenhar a arte com a IA de imagem? (o site pergunta antes de tentar)
+    if (acao === "capacidade_imagem") {
+      const provedor = await provedorDo(user.id);
+      const { data: cfg } = await admin.from("tr_configuracoes").select("modelo").eq("user_id", user.id).maybeSingle();
+      return json(await capacidadeImagem(user.id, provedor, String(corpo.modelo || cfg?.modelo || "gpt-5")));
+    }
+
+    // confere tudo de uma vez: conta, modelo, leitura de imagem e IA de imagem
+    if (acao === "testar_conexao") {
+      const provedor = await provedorDo(user.id);
+      const passos: { id: string; ok: boolean | null; texto: string }[] = [];
+      const marcar = (id: string, ok: boolean | null, texto: string) => passos.push({ id, ok, texto });
+      const seg = (t0: number) => ((Date.now() - t0) / 1000).toFixed(1).replace(".", ",");
+      if (!provedor) {
+        const c = await credDo(user.id);
+        marcar("conta", false, c?.desconectado_motivo ? `A conexão com o ChatGPT caiu: ${c.desconectado_motivo} Entre de novo.` : "Nenhuma conta conectada: entre com o ChatGPT ou salve uma chave de API.");
+        return json({ provedor, passos });
+      }
+      const { data: cfg } = await admin.from("tr_configuracoes").select("modelo").eq("user_id", user.id).maybeSingle();
+      const modelo = String(corpo.modelo || cfg?.modelo || "gpt-4o");
+      if (provedor === "chatgpt") {
+        try {
+          const t0 = Date.now();
+          await tokenChatGPT(user.id);
+          const c = await credDo(user.id);
+          marcar("conta", true, `Conta do ChatGPT conectada${c?.email ? ` (${c.email})` : ""} — acesso conferido em ${seg(t0)} s; ele se renova sozinho.`);
+        } catch (e) {
+          marcar("conta", false, (e as Error).message);
+          return json({ provedor, modelo, passos });
+        }
+        try {
+          const m = (await modelosChatGPT(user.id, true)).get(modelo);
+          if (!m) marcar("modelo", false, `O modelo ${modelo} não aparece na sua conta. Escolha outro em “Modelo de tradução”.`);
+          else if (Array.isArray(m.input_modalities) && !m.input_modalities.includes("image")) marcar("modelo", false, `O modelo ${modelo} não lê imagens: escolha outro.`);
+          else if (m.upgrade?.model) marcar("modelo", null, `O modelo ${modelo} vai ser aposentado pela OpenAI; troque para ${m.upgrade.model}.`);
+        } catch { /* a lista não é essencial */ }
+      } else {
+        marcar("conta", true, "Chave de API salva.");
+      }
+      try {
+        const t0 = Date.now();
+        const r = lerJson(await perguntarModelo(user.id, provedor, modelo, "Responda só com JSON.", 'Devolva exatamente {"ok":true}', [], "low"));
+        marcar("texto", r.ok === true, `O modelo ${modelo} respondeu em ${seg(t0)} s.`);
+      } catch (e) {
+        marcar("texto", false, `O modelo ${modelo} não respondeu: ${(e as Error).message}`);
+        return json({ provedor, modelo, passos });
+      }
+      try {
+        const t0 = Date.now();
+        const r = lerJson(await perguntarModelo(user.id, provedor, modelo, "Responda só com JSON.", 'Qual é a cor desta imagem? Devolva {"cor":"nome da cor em português"}', [IMAGEM_TESTE], "low"));
+        const cor = String(r.cor || "");
+        const certo = /vermelh|red/i.test(cor);
+        marcar("leitura", certo, certo ? `Lê imagens: ok (${seg(t0)} s).` : `Leu a imagem, mas respondeu “${cor.slice(0, 40)}” (esperado: vermelho).`);
+      } catch (e) {
+        marcar("leitura", false, `Não conseguiu ler imagem: ${(e as Error).message}`);
+      }
+      const cap = await capacidadeImagem(user.id, provedor, modelo);
+      marcar("arte", cap.ok, cap.detalhe);
+      return json({ provedor, modelo, passos });
     }
 
     if (acao === "publicar_capitulo") {
@@ -1114,7 +1439,7 @@ Responda APENAS com JSON: {"textos":["versão curta 0","versão curta 1"]} — u
       if (!r.ok) return json({ erro: r.erro }, 400);
       if (!r.serie && obra.bettermanga_serie) {
         // a obra foi apagada (ou desligada) lá: esquece o link antigo
-        await admin.from("obras").update({ bettermanga_serie: null, bettermanga_slug: null }).eq("id", obra.id);
+        await admin.from("tr_obras").update({ bettermanga_serie: null, bettermanga_slug: null }).eq("id", obra.id);
       }
       return json({ ...r, site: BM_SITE });
     }
@@ -1147,7 +1472,7 @@ Responda APENAS com JSON: {"textos":["versão curta 0","versão curta 1"]} — u
       });
       if (r.conflito) return json({ ok: false, conflito: r.conflito, motivo: r.erro });
       if (!r.ok) return json({ erro: r.erro }, 400);
-      await admin.from("obras").update({ bettermanga_serie: r.serie.id, bettermanga_slug: r.serie.slug, bettermanga_em: new Date().toISOString() }).eq("id", obra.id);
+      await admin.from("tr_obras").update({ bettermanga_serie: r.serie.id, bettermanga_slug: r.serie.slug, bettermanga_em: new Date().toISOString() }).eq("id", obra.id);
       return json({ ...r, site: BM_SITE });
     }
 
@@ -1161,13 +1486,18 @@ Responda APENAS com JSON: {"textos":["versão curta 0","versão curta 1"]} — u
       });
       if (!r.ok) return json({ erro: r.erro }, 400);
       if (r.adicionados || r.atualizados) {
-        await admin.from("capitulos").update({ bettermanga_em: new Date().toISOString(), bettermanga_paginas: p.paginas.length }).eq("id", p.cap.id);
+        await admin.from("tr_capitulos").update({ bettermanga_em: new Date().toISOString(), bettermanga_paginas: p.paginas.length }).eq("id", p.cap.id);
       }
       return json({ ...r, numero: Number(p.cap.numero), paginas: p.paginas.length, site: BM_SITE });
     }
 
     return json({ erro: "Ação desconhecida." }, 400);
   } catch (err) {
-    return json({ erro: (err as Error).message || String(err) }, 500);
+    const e = err as ErroIA;
+    const msg = e?.message || String(err);
+    // aparece nos logs da função (sem tokens): ajuda a achar o que falhou
+    console.error(JSON.stringify({ acao: acaoAtual, erro: msg.slice(0, 300), tipo: e?.tipo || null, codigo: e?.codigo || null, ms: Date.now() - inicio }));
+    if (err instanceof ErroIA) return json({ erro: msg, tipo: e.tipo, codigo: e.codigo }, e.status);
+    return json({ erro: msg }, 500);
   }
 });

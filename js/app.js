@@ -130,10 +130,10 @@ let ultimoResumo = {}; // resumo do último capítulo feito pela fila (vai junto
 const avisarFila = (detalhe) => window.dispatchEvent(new CustomEvent("tdo-fila", { detail: detalhe }));
 
 async function executarItemFila(item, tarefa) {
-  const cap = checar(await sb.from("capitulos").select("*, obras(*)").eq("id", item.capId).maybeSingle());
+  const cap = checar(await sb.from("tr_capitulos").select("*, obras:tr_obras(*)").eq("id", item.capId).maybeSingle());
   if (!cap) return { feitas: 0, erros: 0 }; // capítulo apagado: só sai da fila
   const obra = cap.obras;
-  const paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", cap.id).order("ordem"));
+  const paginas = checar(await sb.from("tr_paginas").select("*").eq("capitulo_id", cap.id).order("ordem"));
   const prog = (f, t, e, rot) => {
     const msg = `${rot} ${f}/${t} páginas${e ? ` · ${e} com erro` : ""}`;
     tarefa.mostrar(msg);
@@ -149,14 +149,14 @@ async function executarItemFila(item, tarefa) {
   }
   // resumo do capítulo: quantas ficaram certas, quantas pedem uma olhada, quantas faltaram
   if (lista.length && !r.parou) {
-    const st = checar(await sb.from("paginas").select("status").eq("capitulo_id", cap.id)).map((p) => p.status);
+    const st = checar(await sb.from("tr_paginas").select("status").eq("capitulo_id", cap.id)).map((p) => p.status);
     const certas = st.filter((x) => x === "salva" || x === "revisada").length, olhar = st.filter((x) => x === "atencao").length, faltam = st.length - certas - olhar;
     ultimoResumo = { texto: `Cap. ${Number(cap.numero)}: ${certas} página(s) certa(s)${olhar ? `, ${olhar} com ⚠ para conferir` : ""}${faltam ? `, ${faltam} sem tradução` : ""}.`, erro: !!(olhar || faltam) };
     aviso(ultimoResumo.texto, ultimoResumo.erro ? "erro" : "");
   }
   // terminou o capítulo inteiro: manda só o capítulo para a obra que já está no Better Mangá
   if (item.enviarBM && !r.parou && !r.parado && obra.bettermanga_serie) {
-    const agora = checar(await sb.from("paginas").select("status").eq("capitulo_id", cap.id));
+    const agora = checar(await sb.from("tr_paginas").select("status").eq("capitulo_id", cap.id));
     if (agora.length && agora.every((p) => PRONTAS.includes(p.status))) {
       tarefa.mostrar("enviando ao Better Mangá…");
       try {
@@ -316,7 +316,7 @@ function botaoCarregando(btn, texto) {
 }
 
 async function carregarConfig() {
-  const { data } = await sb.from("configuracoes").select("*").eq("user_id", usuario.id).maybeSingle();
+  const { data } = await sb.from("tr_configuracoes").select("*").eq("user_id", usuario.id).maybeSingle();
   if (data) config = data;
   chamar("status").then((s) => $("#pontoConexao").classList.toggle("on", !!s.conectado)).catch(() => {});
 }
@@ -404,14 +404,14 @@ function formObra(obra = null, aoSalvar) {
           traduzir_placas: f.placas.checked, traduzir_sfx: f.sfx.checked, glossario_auto: f.glosAuto.checked,
         };
         let salvo = obra
-          ? checar(await sb.from("obras").update(dados).eq("id", obra.id).select().single())
-          : checar(await sb.from("obras").insert(dados).select().single());
+          ? checar(await sb.from("tr_obras").update(dados).eq("id", obra.id).select().single())
+          : checar(await sb.from("tr_obras").insert(dados).select().single());
         const arq = f.capa.files[0];
         if (arq) {
           const path = `${usuario.id}/${salvo.id}/capa.${extensao(arq.name)}`;
           checar(await sb.storage.from(BUCKET).upload(path, arq, { upsert: true, contentType: arq.type }));
           cacheUrl.delete(path);
-          salvo = checar(await sb.from("obras").update({ capa_path: path }).eq("id", salvo.id).select().single());
+          salvo = checar(await sb.from("tr_obras").update({ capa_path: path }).eq("id", salvo.id).select().single());
         }
         aviso(obra ? "Obra atualizada." : "Obra criada!");
         aoSalvar(salvo);
@@ -444,7 +444,7 @@ function formObra(obra = null, aoSalvar) {
 
 async function telaObras() {
   tela(h("div", { class: "carregando" }, "Carregando obras…"));
-  const obras = checar(await sb.from("obras").select("*, capitulos(count)").order("created_at", { ascending: false }));
+  const obras = checar(await sb.from("tr_obras").select("*, capitulos:tr_capitulos(count)").order("created_at", { ascending: false }));
   const area = h("div", {});
   const btnNova = h("button", { class: "btn primario" }, "+ Nova obra");
   btnNova.onclick = () => {
@@ -504,8 +504,8 @@ async function apagarPasta(prefixo) {
 
 async function telaObra(id, enviar = null) {
   tela(h("div", { class: "carregando" }, "Carregando…"));
-  const obra = checar(await sb.from("obras").select("*").eq("id", id).single());
-  const caps = checar(await sb.from("capitulos").select("*, paginas(status)").eq("obra_id", id).order("numero", { ascending: false }));
+  const obra = checar(await sb.from("tr_obras").select("*").eq("id", id).single());
+  const caps = checar(await sb.from("tr_capitulos").select("*, paginas:tr_paginas(status)").eq("obra_id", id).order("numero", { ascending: false }));
   const area = h("div", {});
 
   const btnEditar = h("button", { class: "btn" }, "Editar");
@@ -515,7 +515,7 @@ async function telaObra(id, enviar = null) {
     if (!confirm(`Apagar "${obra.titulo}" com todos os capítulos e imagens? Não dá para desfazer.${obra.bettermanga_serie ? "\n\nO que já foi enviado ao Better Mangá continua lá." : ""}`)) return;
     const fim = botaoCarregando(btnApagar, "Apagando…");
     try {
-      checar(await sb.from("obras").delete().eq("id", id));
+      checar(await sb.from("tr_obras").delete().eq("id", id));
       await apagarPasta(`${usuario.id}/${id}`).catch(() => {});
       aviso("Obra apagada.");
       location.hash = "#/obras";
@@ -603,7 +603,7 @@ async function enviarPaginas(obra, capId, arquivos, ordemInicial, progresso) {
     linhas.push({ capitulo_id: capId, ordem, original_path: path });
     progresso?.(i + 1, lista.length);
   }
-  if (linhas.length) checar(await sb.from("paginas").insert(linhas));
+  if (linhas.length) checar(await sb.from("tr_paginas").insert(linhas));
 }
 
 function formCapitulo(obra, numero) {
@@ -619,7 +619,7 @@ function formCapitulo(obra, numero) {
       if (!arquivos.files.length) return aviso("Escolha as páginas.", "erro");
       btn.disabled = true;
       try {
-        const cap = checar(await sb.from("capitulos").insert({ obra_id: obra.id, numero: Number(num.value), titulo: titulo.value.trim() || null }).select().single());
+        const cap = checar(await sb.from("tr_capitulos").insert({ obra_id: obra.id, numero: Number(num.value), titulo: titulo.value.trim() || null }).select().single());
         await enviarPaginas(obra, cap.id, arquivos.files, 1, (a, t) => (btn.textContent = `Enviando ${a}/${t}…`));
         aviso("Capítulo criado!");
         location.hash = `#/capitulo/${cap.id}`;
@@ -696,7 +696,7 @@ async function traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar = true
     for (const b of todos.sort((a, c) => c._margem - a._margem)) if (!ficam.some((f) => sobrepoe(f, b) > 0.35)) ficam.push(b);
     ficam.sort((a, c) => a.ty - c.ty || a.tx - c.tx);
     const baloes = ficam.map(({ _margem, ...b }) => b);
-    if (gravar) checar(await sb.from("paginas").update({ baloes, modelo: modeloUsado, status: "traduzida", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id));
+    if (gravar) checar(await sb.from("tr_paginas").update({ baloes, modelo: modeloUsado, status: "traduzida", erro: null, updated_at: new Date().toISOString() }).eq("id", pagina.id));
     r = { baloes, termos, modelo: modeloUsado };
   }
   await aprenderTermos(obra, r.termos).catch(() => {});
@@ -706,7 +706,7 @@ async function traduzirComIA(pagina, obra, modelo, img, aoPasso, { gravar = true
 // Glossário automático: junta no glossário da obra os nomes/termos novos que a IA encontrou.
 async function aprenderTermos(obra, termos) {
   if (!termos?.length || obra?.glossario_auto === false) return;
-  const atual = checar(await sb.from("obras").select("glossario").eq("id", obra.id).single()).glossario || "";
+  const atual = checar(await sb.from("tr_obras").select("glossario").eq("id", obra.id).single()).glossario || "";
   const linhas = atual.split("\n").map((l) => l.trim()).filter(Boolean);
   const ja = new Set(linhas.map((l) => l.split("=")[0].trim().toLowerCase()));
   const novos = [];
@@ -717,7 +717,7 @@ async function aprenderTermos(obra, termos) {
   }
   if (!novos.length || linhas.length >= 400) return;
   const glossario = [...linhas, ...novos].slice(0, 400).join("\n");
-  checar(await sb.from("obras").update({ glossario }).eq("id", obra.id));
+  checar(await sb.from("tr_obras").update({ glossario }).eq("id", obra.id));
   obra.glossario = glossario;
 }
 
@@ -806,7 +806,7 @@ function originalEmCache(path) {
   return cacheOriginais.get(path);
 }
 async function linhasVizinhas(pagina) {
-  const rows = checar(await sb.from("paginas").select("*").eq("capitulo_id", pagina.capitulo_id).in("ordem", [pagina.ordem - 1, pagina.ordem + 1]));
+  const rows = checar(await sb.from("tr_paginas").select("*").eq("capitulo_id", pagina.capitulo_id).in("ordem", [pagina.ordem - 1, pagina.ordem + 1]));
   return { cima: rows.find((r) => r.ordem === pagina.ordem - 1) || null, baixo: rows.find((r) => r.ordem === pagina.ordem + 1) || null };
 }
 // Desenha a página; se algum balão continua na página vizinha, monta as duas juntas para ele sair inteiro.
@@ -888,7 +888,7 @@ async function salvarImagemTraduzida(pagina, obra, { img: imgPronta, status, rev
   if (Array.isArray(pagina.retoques)) dados.retoques = pagina.retoques;
   if (Array.isArray(pagina.ignorados)) dados.ignorados = pagina.ignorados;
   if (typeof pagina.manual === "boolean") dados.manual = pagina.manual;
-  checar(await sb.from("paginas").update(dados).eq("id", pagina.id));
+  checar(await sb.from("tr_paginas").update(dados).eq("id", pagina.id));
   if (pagina.traduzida_path && pagina.traduzida_path !== path) {
     sb.storage.from(BUCKET).remove([pagina.traduzida_path]).catch(() => {});
     cacheUrl.delete(pagina.traduzida_path);
@@ -976,7 +976,7 @@ async function revisarPagina(pagina, obra, modelo, aoPasso) {
     const pendentes = [...locais, ...falhas, ...daIA];
     const revisao = { quando: new Date().toISOString(), nota: r?.nota, modelo: r?.modelo, corrigidos, pendentes };
     const status = pendentes.length ? "atencao" : "revisada";
-    checar(await sb.from("paginas").update({ status, revisao }).eq("id", pagina.id));
+    checar(await sb.from("tr_paginas").update({ status, revisao }).eq("id", pagina.id));
     Object.assign(pagina, { baloes, status, revisao, ignorados });
     await sincronizarCostura(pagina, baloes, obra, img).catch(() => {});
     return { status, revisao };
@@ -1233,7 +1233,7 @@ async function salvarConferindo(pagina, obra, modelo, img, baloes, { vizinhas = 
   const locais = problemasLocais(salvo.relatorio, baloes, obra).filter((p) => p.tipo !== "arte");
   if (locais.length) {
     const revisao = revisaoDe([...falhas, ...locais]);
-    checar(await sb.from("paginas").update({ status: "atencao", revisao }).eq("id", pagina.id));
+    checar(await sb.from("tr_paginas").update({ status: "atencao", revisao }).eq("id", pagina.id));
     Object.assign(pagina, { status: "atencao", revisao });
   } else Object.assign(pagina, { status: "salva" });
   Object.assign(pagina, { baloes, traduzida_path: salvo.path });
@@ -1242,9 +1242,9 @@ async function salvarConferindo(pagina, obra, modelo, img, baloes, { vizinhas = 
 
 async function telaCapitulo(id) {
   tela(h("div", { class: "carregando" }, "Carregando…"));
-  const cap = checar(await sb.from("capitulos").select("*, obras(*)").eq("id", id).single());
+  const cap = checar(await sb.from("tr_capitulos").select("*, obras:tr_obras(*)").eq("id", id).single());
   const obra = cap.obras;
-  let paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", id).order("ordem"));
+  let paginas = checar(await sb.from("tr_paginas").select("*").eq("capitulo_id", id).order("ordem"));
 
   const modelo = seletorModelo(config.modelo);
   const refazer = h("input", { type: "checkbox" });
@@ -1269,7 +1269,7 @@ async function telaCapitulo(id) {
   revisarDepois.onchange = () => (corrigir.closest("label").hidden = revisarDepois.checked);
   const btnRevisar = h("button", { class: "btn" }, "🔍 Revisar tudo");
   const atualizarProgresso = (frac, texto) => { progresso.hidden = false; $("i", progresso).style.width = `${frac * 100}%`; $("small", progresso).textContent = texto; };
-  const recarregar = async () => { paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", id).order("ordem")); desenhar(); };
+  const recarregar = async () => { paginas = checar(await sb.from("tr_paginas").select("*").eq("capitulo_id", id).order("ordem")); desenhar(); };
 
   // envio automático ao Better Mangá (só aparece se a obra já está lá: aí vai só o capítulo)
   const enviarBM = h("input", { type: "checkbox", checked: !!obra.bettermanga_serie });
@@ -1331,7 +1331,7 @@ async function telaCapitulo(id) {
     if (!confirm(`Apagar o capítulo ${Number(cap.numero)} e suas imagens?${cap.bettermanga_em ? "\n\nO que já foi enviado ao Better Mangá continua lá." : ""}`)) return;
     const fim = botaoCarregando(btnApagar, "Apagando…");
     try {
-      checar(await sb.from("capitulos").delete().eq("id", id));
+      checar(await sb.from("tr_capitulos").delete().eq("id", id));
       await apagarPasta(`${usuario.id}/${obra.id}/${id}`).catch(() => {});
       location.hash = `#/obra/${obra.id}`;
     } catch (e) { aviso(e.message, "erro"); fim(); }
@@ -1363,9 +1363,9 @@ async function telaCapitulo(id) {
 // ---------- editor de página (mostra exatamente o resultado final) ----------
 async function telaPagina(id) {
   tela(h("div", { class: "carregando" }, "Abrindo página…"));
-  const pagina = checar(await sb.from("paginas").select("*, capitulos(id, numero, obras(*))").eq("id", id).single());
+  const pagina = checar(await sb.from("tr_paginas").select("*, capitulos:tr_capitulos(id, numero, obras:tr_obras(*))").eq("id", id).single());
   const cap = pagina.capitulos, obra = cap.obras;
-  const vizinhas = checar(await sb.from("paginas").select("id, ordem").eq("capitulo_id", cap.id).order("ordem"));
+  const vizinhas = checar(await sb.from("tr_paginas").select("id, ordem").eq("capitulo_id", cap.id).order("ordem"));
   const idx = vizinhas.findIndex((v) => v.id === id);
   const ant = vizinhas[idx - 1], prox = vizinhas[idx + 1];
   const imgOriginal = await carregarImagem(pagina.original_path);
@@ -2120,7 +2120,7 @@ const ERRO_FATAL = /OpenAI \(401\)|quota|billing|Conecte sua conta|limite de uso
 async function unidadesDeTrabalho(paginas, aoPasso) {
   const ids = new Set(paginas.map((p) => p.id));
   const capId = paginas[0]?.capitulo_id;
-  const todas = capId ? checar(await sb.from("paginas").select("*").eq("capitulo_id", capId).order("ordem")) : [];
+  const todas = capId ? checar(await sb.from("tr_paginas").select("*").eq("capitulo_id", capId).order("ordem")) : [];
   const sozinhas = () => paginas.map((p) => [p]);
   if (todas.length < 2) return sozinhas();
   // só tiras (página bem mais alta que larga) podem ter balão cortado entre imagens
@@ -2277,7 +2277,7 @@ function painelTraduzirObra(obra, modo = "traduzir") {
   btn.onclick = async () => {
     const fim = botaoCarregando(btn, "Separando capítulos…");
     try {
-      const caps = checar(await sb.from("capitulos").select("id, numero, paginas(status)").eq("obra_id", obra.id).order("numero"));
+      const caps = checar(await sb.from("tr_capitulos").select("id, numero, paginas:tr_paginas(status)").eq("obra_id", obra.id).order("numero"));
       const escolhidos = caps.filter((c) => modo === "traduzir"
         ? c.paginas.some((p) => !PRONTAS.includes(p.status))
         : c.paginas.some((p) => ["salva", "atencao", "traduzida"].includes(p.status) || (extra.checked && p.status === "revisada")));
@@ -2358,7 +2358,7 @@ function importadorCapitulos(obra, capsExistentes) {
     const criados = [];
     for (const c of escolhidos) {
       try {
-        const cap = checar(await sb.from("capitulos").insert({ obra_id: obra.id, numero: Number(c.numero), titulo: c.titulo || null }).select().single());
+        const cap = checar(await sb.from("tr_capitulos").insert({ obra_id: obra.id, numero: Number(c.numero), titulo: c.titulo || null }).select().single());
         const linhas = new Array(c.paginas.length);
         const fila = c.paginas.map((pg, i) => ({ pg, i }));
         const enviar = async () => {
@@ -2374,7 +2374,7 @@ function importadorCapitulos(obra, capsExistentes) {
           }
         };
         await Promise.all([enviar(), enviar(), enviar()]);
-        const paginas = checar(await sb.from("paginas").insert(linhas).select());
+        const paginas = checar(await sb.from("tr_paginas").insert(linhas).select());
         existentes.add(Number(c.numero));
         criados.push({ cap, paginas });
       } catch (e) { erros++; aviso(`Cap. ${c.numero}: ${e.message}`, "erro"); }
@@ -2418,14 +2418,14 @@ async function telaImportar(payload) {
     if (!dados.titulo) return aviso("Não encontrei o título da obra. Use a página da OBRA (não do capítulo).", "erro");
     let existente = null;
     if (dados.fonte_url) {
-      const r = await sb.from("obras").select("id, titulo").eq("fonte_url", dados.fonte_url).maybeSingle();
+      const r = await sb.from("tr_obras").select("id, titulo").eq("fonte_url", dados.fonte_url).maybeSingle();
       existente = r.data;
     }
     const btnCriar = h("button", { class: "btn primario" }, "Criar obra");
     btnCriar.onclick = async () => {
       const fim = botaoCarregando(btnCriar, "Criando…");
       try {
-        const obra = checar(await sb.from("obras").insert({ ...dados, idioma_destino: config.idioma_destino }).select().single());
+        const obra = checar(await sb.from("tr_obras").insert({ ...dados, idioma_destino: config.idioma_destino }).select().single());
         // tenta guardar uma cópia da capa (se o site permitir)
         if (dados.capa_url) {
           try {
@@ -2434,7 +2434,7 @@ async function telaImportar(payload) {
               const b = await r.blob();
               const path = `${usuario.id}/${obra.id}/capa.${(b.type.split("/")[1] || "jpg").replace("jpeg", "jpg")}`;
               await sb.storage.from(BUCKET).upload(path, b, { upsert: true, contentType: b.type });
-              await sb.from("obras").update({ capa_path: path }).eq("id", obra.id);
+              await sb.from("tr_obras").update({ capa_path: path }).eq("id", obra.id);
             }
           } catch { /* fica com o link da capa */ }
         }
@@ -2520,9 +2520,9 @@ async function telaImportar(payload) {
 // ---------- leitor ----------
 async function telaLeitor(id) {
   tela(h("div", { class: "carregando" }, "Carregando…"));
-  const cap = checar(await sb.from("capitulos").select("*, obras(id, titulo)").eq("id", id).single());
-  const paginas = checar(await sb.from("paginas").select("*").eq("capitulo_id", id).order("ordem"));
-  const caps = checar(await sb.from("capitulos").select("id, numero").eq("obra_id", cap.obra_id).order("numero"));
+  const cap = checar(await sb.from("tr_capitulos").select("*, obras:tr_obras(id, titulo)").eq("id", id).single());
+  const paginas = checar(await sb.from("tr_paginas").select("*").eq("capitulo_id", id).order("ordem"));
+  const caps = checar(await sb.from("tr_capitulos").select("id, numero").eq("obra_id", cap.obra_id).order("numero"));
   const i = caps.findIndex((c) => c.id === id);
   let original = false;
   const pilha = h("div", { class: "leitor" });
@@ -2657,7 +2657,7 @@ async function telaConexao(codigo) {
         // o modelo salvo não existe nesta conta: troca o padrão pelo melhor disponível
         const novo = recomendados[0] || modelos[0];
         selModelo.value = novo;
-        sb.from("configuracoes").upsert({ user_id: usuario.id, modelo: novo, updated_at: new Date().toISOString() }).select().single()
+        sb.from("tr_configuracoes").upsert({ user_id: usuario.id, modelo: novo, updated_at: new Date().toISOString() }).select().single()
           .then(({ data }) => { if (data) { config = data; aviso(`Modelo padrão ajustado para ${novo}`); } });
       }
     }).catch((e) => aviso(e.message, "erro"));
@@ -2669,7 +2669,7 @@ async function telaConexao(codigo) {
       const fim = botaoCarregando(btnSalvar, "Salvando…");
       try {
         const dados = { user_id: usuario.id, modelo: outro.value.trim() || selModelo.value, idioma_destino: destino.value, updated_at: new Date().toISOString() };
-        config = checar(await sb.from("configuracoes").upsert(dados).select().single());
+        config = checar(await sb.from("tr_configuracoes").upsert(dados).select().single());
         aviso(`Modelo padrão: ${config.modelo}`);
         outro.value = "";
       } catch (e) { aviso(e.message, "erro"); }
@@ -2711,8 +2711,8 @@ function cartaoArmazenamento() {
     try {
       const [arquivos, pgs, obras] = await Promise.all([
         listarPasta(usuario.id),
-        todasLinhas(() => sb.from("paginas").select("id, original_path, traduzida_path, baloes").order("id")),
-        todasLinhas(() => sb.from("obras").select("id, capa_path").order("id")),
+        todasLinhas(() => sb.from("tr_paginas").select("id, original_path, traduzida_path, baloes").order("id")),
+        todasLinhas(() => sb.from("tr_obras").select("id, capa_path").order("id")),
       ]);
       const usados = new Set([...obras.map((o) => o.capa_path),
         ...pgs.flatMap((p) => [p.original_path, p.traduzida_path, ...(p.baloes || []).map((b) => b?.repintura?.path)])].filter(Boolean));
